@@ -48,11 +48,12 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 `AGENT_NAME` sets the tab-group name (defaults to the client's name).
 
-## Tools (21, all scoped to the calling session)
+## Tools (23, all scoped to the calling session)
 
 | | | |
 |---|---|---|
 | `browser_open_tab` | `browser_list_tabs` | `browser_close_tab` |
+| `browser_attach_tab` | `browser_detach_tab` | |
 | `browser_navigate` | `browser_snapshot` | `browser_screenshot` |
 | `browser_click` | `browser_fill` | `browser_fill_form` |
 | `browser_select` | `browser_hover` | `browser_press_key` |
@@ -61,6 +62,12 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 | `browser_extract` | `browser_activate_tab` | `browser_session_end` |
 
 Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) → `submit_form` → `wait_for` → `screenshot`.
+
+**Highlights added in v0.3.0 — take over an existing tab**
+- `browser_attach_tab {current:true | tabId | match}` — hand an agent a page **the user already has open** (logged-in admin panel, half-filled form, a tab deep in some flow). It opens nothing, navigates nowhere, doesn't reorder the tab bar and doesn't steal focus; every other tool then works on that `tabId`.
+- `browser_list_tabs {all:true}` — see every tab in Chrome with `owner` (which agent holds it, `null` = free) and `current` (the one the user is looking at), so you can pick what to attach.
+- `browser_detach_tab {tabId}` — release it, page untouched. Taken-over tabs are **released, never closed** by `session_end`, and `close_tab` refuses them unless `force:true`.
+- Ownership is still enforced: an agent can only drive tabs it opened or explicitly attached, and attaching a tab another live session holds needs `force:true`.
 
 **Highlights added in v0.2.0**
 - `browser_upload_file` — feeds file bytes straight into `<input type=file>` via `DataTransfer`; **no OS file-picker dialog** pops up. Works even when the input is CSS-hidden, and handles drag-and-drop dropzones.
@@ -143,15 +150,21 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 `AGENT_NAME` 决定标签组的名字（不填则用客户端名）。
 
-## agent 能用的工具（21 个，均限本会话）
+## agent 能用的工具（23 个，均限本会话）
 
-`browser_open_tab` `browser_list_tabs` `browser_close_tab` `browser_navigate`
+`browser_open_tab` `browser_list_tabs` `browser_close_tab` `browser_attach_tab` `browser_detach_tab` `browser_navigate`
 `browser_snapshot` `browser_screenshot` `browser_click` `browser_fill` `browser_fill_form`
 `browser_select` `browser_hover` `browser_press_key` `browser_submit_form` `browser_upload_file`
 `browser_scroll` `browser_evaluate` `browser_wait_for` `browser_console` `browser_extract`
 `browser_activate_tab` `browser_session_end`
 
 典型流程：`open_tab` → `snapshot`（拿 uid）→ `click`/`fill`（用 uid）→ `submit_form` → `wait_for` → `screenshot`。
+
+**v0.3.0 新增亮点 —— 接管已有标签页**
+- `browser_attach_tab {current:true | tabId | match}` —— 把**用户已经开着的页面**直接交给 agent（登录态的后台、填了一半的表单、走到流程中间的页面）。全程不新建标签、不导航、不打乱标签栏顺序、不抢焦点；接管后其余工具照常用这个 `tabId`。
+- `browser_list_tabs {all:true}` —— 列出 Chrome 里所有标签，带 `owner`（被哪个 agent 占着，`null` = 没人管）和 `current`（用户当前正看的那一页），据此挑一个接管。
+- `browser_detach_tab {tabId}` —— 放手，页面原封不动。接管来的标签在 `session_end` 时**只归还、不关闭**，`close_tab` 也会拒绝关它（除非 `force:true`）。
+- 归属约束仍在：agent 只能操作自己开的或明确接管的标签；抢别的活跃会话手里的标签要 `force:true`。
 
 **v0.2.0 新增亮点**
 - `browser_upload_file` —— 经 `DataTransfer` 把文件字节直接投喂进 `<input type=file>`，**不弹系统文件对话框**。input 被 CSS 藏起来也能用，还支持拖拽上传区。

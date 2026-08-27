@@ -41,7 +41,7 @@ function execute(session, action, params = {}) {
     }
     const id = 'b' + (++seq);
     const extra = Number(params.timeoutMs || params.waitMs || 0);
-    const slow = ['screenshot', 'snapshot', 'open_tab', 'navigate', 'upload', 'submit'];
+    const slow = ['screenshot', 'snapshot', 'open_tab', 'attach_tab', 'navigate', 'upload', 'submit'];
     const timeoutMs = extra + (slow.includes(action) ? 45000 : 20000);
     const timer = setTimeout(() => {
       pending.delete(id);

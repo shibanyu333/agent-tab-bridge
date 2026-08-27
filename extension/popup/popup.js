@@ -27,10 +27,10 @@ async function refresh() {
     name.textContent = s.name;
     const meta = document.createElement('span');
     meta.className = 'meta';
-    meta.textContent = `${s.tabs} 页${s.active ? '' : ' · 已结束'}`;
+    meta.textContent = `${s.tabs} 页${s.adopted ? ` · 接管 ${s.adopted}` : ''}${s.active ? '' : ' · 已结束'}`;
     const btn = document.createElement('button');
     btn.textContent = '清理';
-    btn.title = '关闭该会话的所有标签页';
+    btn.title = '关闭该会话自己开的标签页(接管来的只归还,不关)';
     btn.onclick = async () => {
       await chrome.runtime.sendMessage({ __atbPopup: true, op: 'end_session', id: s.id });
       refresh();

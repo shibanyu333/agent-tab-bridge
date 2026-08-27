@@ -106,23 +106,50 @@ const run = (fn) => async (args) => { try { return await fn(args); } catch (e) {
 
 server.tool(
   'browser_open_tab',
-  '在本 agent 的彩色标签组中后台打开新标签页(不抢用户焦点),返回 tabId。',
+  '后台新开一个标签页(不抢用户焦点),返回 tabId。' +
+    '注意:如果目标页面用户已经开着(尤其是已登录的后台),用 browser_attach_tab 直接接管那一页,别在这儿重开一个。',
   { url: z.string().describe('要打开的网址') },
   run(async ({ url }) => text(await cmd('open_tab', { url })))
 );
 
 server.tool(
   'browser_list_tabs',
-  '列出本会话拥有的标签页(只能操作这些 tab)。',
-  {},
-  run(async () => text(await cmd('list_tabs')))
+  '列出标签页。默认只列本会话在操作的;传 all:true 列出 Chrome 里所有标签页(含用户自己开的),' +
+    '每条带 owner(被哪个 agent 占着,null=没人管)、current(是不是用户当前看的那一页),用来挑一个 attach。',
+  {
+    all: z.boolean().optional().describe('true=列出浏览器里全部标签页'),
+    match: z.string().optional().describe('配合 all:按标题或网址关键字过滤'),
+  },
+  run(async ({ all, match }) => text(await cmd(all ? 'list_all_tabs' : 'list_tabs', { match })))
+);
+
+server.tool(
+  'browser_attach_tab',
+  '接管一个已经打开的标签页,拿到操作权 —— 不新建任何页面、不导航、不改变标签栏顺序、不抢焦点。' +
+    '用户说"就用我现在这个页面 / 接管这一页"时传 current:true;也可以传 tabId(从 browser_list_tabs all:true 拿)或 match 关键字。' +
+    '接管后 snapshot/click/fill 等全部工具照常可用;完事用 browser_detach_tab 还给用户(session 结束时也会自动归还,绝不会替用户关页面)。',
+  {
+    tabId: z.number().optional().describe('要接管的标签页 id'),
+    current: z.boolean().optional().describe('接管用户当前正在看的那一页'),
+    match: z.string().optional().describe('按标题/网址关键字定位,匹配到多个会报错让你改用 tabId'),
+    group: z.boolean().optional().describe('默认 false:原地接管。true=拉进本 agent 的彩色标签组(会挪动标签位置)'),
+    force: z.boolean().optional().describe('该标签正被别的 agent 占用时强行抢过来'),
+  },
+  run(async (a) => text(await cmd('attach_tab', a)))
+);
+
+server.tool(
+  'browser_detach_tab',
+  '放手:把接管来的标签页还给用户,页面保持打开、内容不变。',
+  { tabId: z.number(), ungroup: z.boolean().optional() },
+  run(async (a) => text(await cmd('detach_tab', a)))
 );
 
 server.tool(
   'browser_close_tab',
-  '关闭本会话的一个标签页。',
-  { tabId: z.number() },
-  run(async ({ tabId }) => text(await cmd('close_tab', { tabId })))
+  '关闭一个标签页。接管来的用户标签页默认拒绝关闭(改用 browser_detach_tab),除非 force:true。',
+  { tabId: z.number(), force: z.boolean().optional() },
+  run(async ({ tabId, force }) => text(await cmd('close_tab', { tabId, force })))
 );
 
 server.tool(
@@ -299,7 +326,7 @@ server.tool(
 
 server.tool(
   'browser_session_end',
-  '清理本会话:关闭本 agent 打开的所有标签页及其分组。',
+  '清理本会话:关闭本 agent 自己打开的标签页及其分组;接管来的用户标签页只归还、不关闭。',
   { closeTabs: z.boolean().optional().describe('默认 true') },
   run(async (a) => text(await cmd('session_end', a)))
 );

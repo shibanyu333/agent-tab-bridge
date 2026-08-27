@@ -23,16 +23,22 @@ const tabOwner = new Map();
 
 // ---------- 持久化(SW 重启恢复) ----------
 function persist() {
-  const data = [...sessions.values()].map((s) => ({ ...s, tabIds: [...s.tabIds] }));
+  const data = [...sessions.values()].map((s) => ({ ...s, tabIds: [...s.tabIds], adopted: [...(s.adopted || [])] }));
   chrome.storage.session.set({ atbState: data }).catch(() => {});
 }
 async function restore() {
   const { atbState } = await chrome.storage.session.get('atbState');
   if (!atbState) return;
   for (const raw of atbState) {
-    const s = { ...raw, tabIds: new Set() };
+    const s = { ...raw, tabIds: new Set(), adopted: new Set() };
+    const wasAdopted = new Set(raw.adopted || []);
     for (const tid of raw.tabIds || []) {
-      try { await chrome.tabs.get(tid); s.tabIds.add(tid); tabOwner.set(tid, s.id); } catch {}
+      try {
+        await chrome.tabs.get(tid);
+        s.tabIds.add(tid);
+        tabOwner.set(tid, s.id);
+        if (wasAdopted.has(tid)) s.adopted.add(tid);
+      } catch {}
     }
     sessions.set(s.id, s);
   }
@@ -70,6 +76,7 @@ restore().then(connect);
 function ensureSession(sid, info = {}) {
   let s = sessions.get(sid);
   if (s) {
+    if (!s.adopted) s.adopted = new Set();
     if (info.name) s.name = info.name;
     if (info.color) s.color = info.color;
     s.active = true;
@@ -81,6 +88,7 @@ function ensureSession(sid, info = {}) {
       sessions.delete(oldId);
       old.id = sid;
       old.active = true;
+      if (!old.adopted) old.adopted = new Set();
       if (info.color) old.color = info.color;
       for (const tid of old.tabIds) tabOwner.set(tid, sid);
       sessions.set(sid, old);
@@ -94,6 +102,7 @@ function ensureSession(sid, info = {}) {
     color: info.color || COLORS[sessions.size % COLORS.length],
     groupId: null,
     tabIds: new Set(),
+    adopted: new Set(), // 接管来的用户标签(不是本会话开的),清理时只还不关
     active: true,
   };
   sessions.set(sid, s);
@@ -126,7 +135,10 @@ async function handleBridgeMessage(m) {
 // ---------- tab 归属 / 分组 ----------
 function owned(s, tabId) {
   if (tabOwner.get(tabId) !== s.id) {
-    throw new Error(`tab ${tabId} 不属于会话 "${s.name}" — 只能操作本会话打开的标签页(用 open_tab / list_tabs)`);
+    throw new Error(
+      `tab ${tabId} 不属于会话 "${s.name}" — 要操作它先接管:attach_tab {tabId:${tabId}}(不会新开页面);` +
+      `或用 list_tabs / list_all_tabs 看看有哪些标签`
+    );
   }
 }
 
@@ -148,12 +160,83 @@ async function addToGroup(s, tabId) {
   } catch { /* 分组是视觉标识,失败不影响命令本身 */ }
 }
 
-async function ownTab(s, tabId) {
+// group:false 用于接管用户已经打开的标签 —— chrome.tabs.group 会把 tab 挪到组旁边、
+// 打乱用户的标签栏顺序,所以接管默认原地不动,只在内部记归属。
+async function ownTab(s, tabId, { group = true, adopted = false } = {}) {
   tabOwner.set(tabId, s.id);
   s.tabIds.add(tabId);
+  if (adopted) s.adopted.add(tabId);
   try { await chrome.tabs.update(tabId, { autoDiscardable: false }); } catch {}
-  await addToGroup(s, tabId);
+  if (group) await addToGroup(s, tabId);
   persist();
+}
+
+// 放手:把标签还给用户。只有当初是我们把它拉进本会话分组的才 ungroup,
+// 否则会把用户自己建的标签组给拆了。
+async function releaseTab(s, tabId, ungroup = true) {
+  tabOwner.delete(tabId);
+  s.tabIds.delete(tabId);
+  s.adopted.delete(tabId);
+  try { await chrome.tabs.update(tabId, { autoDiscardable: true }); } catch {}
+  if (ungroup && s.groupId != null) {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (t.groupId === s.groupId) await chrome.tabs.ungroup(tabId);
+    } catch {}
+  }
+  persist();
+}
+
+// 受 Chrome 保护、注入不进去的页面
+const RESTRICTED_URL = /^(chrome|chrome-untrusted|devtools|edge|about|view-source|chrome-extension|moz-extension|file):/i;
+const WEBSTORE_URL = /chromewebstore\.google\.com|chrome\.google\.com\/webstore/i;
+function controllable(t) {
+  const u = t.url || t.pendingUrl || '';
+  return !!u && !RESTRICTED_URL.test(u) && !WEBSTORE_URL.test(u);
+}
+
+function tabInfo(t) {
+  const sid = tabOwner.get(t.id);
+  return {
+    tabId: t.id,
+    windowId: t.windowId,
+    url: t.url,
+    title: t.title,
+    status: t.status,
+    active: t.active,
+    owner: sid ? (sessions.get(sid)?.name || sid) : null,
+  };
+}
+
+// 找出「要接管哪个标签」:显式 tabId / 当前活动标签 / 按标题或网址模糊匹配
+async function resolveTab({ tabId, current, match }) {
+  if (tabId != null) {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    if (!t) throw new Error(`tab ${tabId} 不存在(可能已被关掉)— 用 list_all_tabs 看看现在开着什么`);
+    return t;
+  }
+  if (current) {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+    const q = win ? { active: true, windowId: win.id } : { active: true, lastFocusedWindow: true };
+    const [t] = await chrome.tabs.query(q);
+    if (!t) throw new Error('找不到当前活动标签页(Chrome 里没有普通窗口?)');
+    return t;
+  }
+  if (match) {
+    const q = String(match).toLowerCase();
+    const cands = (await chrome.tabs.query({}))
+      .filter(controllable)
+      .filter((t) => (t.url || '').toLowerCase().includes(q) || (t.title || '').toLowerCase().includes(q));
+    if (!cands.length) throw new Error(`没有标签页匹配 "${match}" — 用 list_all_tabs 看看都开着什么`);
+    if (cands.length > 1) {
+      throw new Error(
+        `有 ${cands.length} 个标签页匹配 "${match}",改用 tabId 精确指定:\n` +
+        cands.map((t) => `  tabId=${t.id}  ${t.title} — ${t.url}`).join('\n')
+      );
+    }
+    return cands[0];
+  }
+  throw new Error('需要 tabId、current:true 或 match 三者之一,来指定接管哪个标签页');
 }
 
 function waitTabComplete(tabId, timeoutMs = 20000) {
@@ -188,7 +271,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (sid == null) return;
   tabOwner.delete(tabId);
   const s = sessions.get(sid);
-  if (s) { s.tabIds.delete(tabId); persist(); }
+  if (s) { s.tabIds.delete(tabId); s.adopted?.delete(tabId); persist(); }
 });
 
 // console 钩子必须赶在页面脚本之前跑,否则早期日志就丢了。
@@ -325,14 +408,94 @@ const handlers = {
     for (const tid of s.tabIds) {
       try {
         const t = await chrome.tabs.get(tid);
-        out.push({ tabId: tid, url: t.url, title: t.title, status: t.status });
+        out.push({ tabId: tid, url: t.url, title: t.title, status: t.status, adopted: s.adopted.has(tid) });
       } catch {}
     }
     return { session: s.name, color: s.color, tabs: out };
   },
 
-  async close_tab(s, { tabId }) {
+  // 列出 Chrome 里所有标签(不限本会话)—— 挑一个来 attach_tab 用
+  async list_all_tabs(s, { match, windowId, includeRestricted = false } = {}) {
+    const all = await chrome.tabs.query(windowId != null ? { windowId } : {});
+    const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+    const q = (match || '').toLowerCase();
+    const tabs = all
+      .filter((t) => includeRestricted || controllable(t))
+      .filter((t) => !q || (t.url || '').toLowerCase().includes(q) || (t.title || '').toLowerCase().includes(q))
+      .map((t) => ({
+        ...tabInfo(t),
+        mine: tabOwner.get(t.id) === s.id,
+        current: !!(win && t.windowId === win.id && t.active),
+      }));
+    return { session: s.name, count: tabs.length, tabs };
+  },
+
+  // 接管一个已经存在的标签页 —— 全程不新建任何页面、不导航、不动标签栏顺序
+  async attach_tab(s, { tabId, current = false, match, group = false, force = false, waitMs = 15000 } = {}) {
+    const tab = await resolveTab({ tabId, current, match });
+    if (!controllable(tab)) {
+      throw new Error(`这个标签页无法被控制(Chrome 保护页面 / 本地文件): ${tab.url || '(未知地址)'}`);
+    }
+
+    const prevSid = tabOwner.get(tab.id);
+    if (prevSid && prevSid !== s.id) {
+      const prev = sessions.get(prevSid);
+      if (prev?.active && !force) {
+        throw new Error(`tab ${tab.id} 正被会话 "${prev.name}" 操作 — 确认要抢过来就传 force:true`);
+      }
+      if (prev) { prev.tabIds.delete(tab.id); prev.adopted?.delete(tab.id); }
+    }
+
+    await ownTab(s, tab.id, { group, adopted: true });
+
+    // 页面若还在加载,等它稳定;已 complete 的不碰
+    const done = tab.status === 'complete'
+      ? { url: tab.url, title: tab.title, status: 'complete' }
+      : await waitTabComplete(tab.id, waitMs);
+
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+    } catch (e) {
+      await releaseTab(s, tab.id);
+      throw new Error(`接管失败,脚本注入不进这个页面:${String(e?.message || e)}`);
+    }
+    // console 钩子本该在 document_start 跑;这里是半路接管,只能记录从现在起的日志
+    let consoleNote;
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['console-hook.js'], world: 'MAIN' });
+      consoleNote = 'console 从接管这一刻开始记录(此前的日志已经错过,要完整日志就 navigate reload 一次)';
+    } catch {
+      consoleNote = '此页面无法注入 console 钩子,console 命令读不到东西';
+    }
+
+    return {
+      tabId: tab.id,
+      url: done.url,
+      title: done.title,
+      status: done.status,
+      windowId: tab.windowId,
+      grouped: group,
+      adopted: true,
+      stolenFrom: prevSid && prevSid !== s.id ? (sessions.get(prevSid)?.name || prevSid) : undefined,
+      note: consoleNote,
+    };
+  },
+
+  // 放手:把接管来的标签还给用户(不关页面)
+  async detach_tab(s, { tabId, ungroup = true } = {}) {
     owned(s, tabId);
+    const wasAdopted = s.adopted.has(tabId);
+    await releaseTab(s, tabId, ungroup);
+    return { detached: tabId, wasAdopted };
+  },
+
+  async close_tab(s, { tabId, force = false }) {
+    owned(s, tabId);
+    if (s.adopted.has(tabId) && !force) {
+      throw new Error(
+        `tab ${tabId} 是接管来的用户标签页,不替用户关。放手用 detach_tab;真要关传 force:true`
+      );
+    }
     await chrome.tabs.remove(tabId);
     return { closed: tabId };
   },
@@ -483,16 +646,30 @@ const handlers = {
     return callContent(tabId, { op: 'console', limit });
   },
 
+  // 改完扩展代码后让它自己重载,省得去 chrome://extensions 手点。
+  // 注意 chrome.runtime.reload() 会连 storage.session 一起清掉 —— 标签页本身不受影响,
+  // 但归属记录会丢,重载后需要重新 attach_tab / open_tab。
+  async reload_extension() {
+    setTimeout(() => chrome.runtime.reload(), 100);
+    return {
+      reloading: true,
+      note: '扩展 1~2 秒内重连;期间的命令会报 extension_not_connected,重试即可。' +
+        '标签页都还在,但归属记录被清空,重连后要重新 attach_tab。',
+    };
+  },
+
   async session_end(s, { closeTabs = true }) {
+    const adopted = [...s.adopted];
     let closed = 0;
     if (closeTabs) {
-      const ids = [...s.tabIds];
+      const ids = [...s.tabIds].filter((id) => !s.adopted.has(id)); // 用户自己的页面绝不代关
       closed = ids.length;
-      try { await chrome.tabs.remove(ids); } catch {}
+      if (ids.length) { try { await chrome.tabs.remove(ids); } catch {} }
     }
+    for (const id of adopted) await releaseTab(s, id);
     s.groupId = null;
     persist();
-    return { closedTabs: closed };
+    return { closedTabs: closed, releasedTabs: adopted.length };
   },
 };
 
@@ -506,13 +683,22 @@ async function handlePopup(msg) {
   if (msg.op === 'status') {
     return {
       connected,
-      sessions: [...sessions.values()].map((s) => ({ id: s.id, name: s.name, color: s.color, active: s.active, tabs: s.tabIds.size })),
+      sessions: [...sessions.values()].map((s) => ({
+        id: s.id, name: s.name, color: s.color, active: s.active,
+        tabs: s.tabIds.size, adopted: s.adopted?.size || 0,
+      })),
     };
   }
   if (msg.op === 'end_session') {
     const s = sessions.get(msg.id);
     if (s) {
-      try { await chrome.tabs.remove([...s.tabIds]); } catch {}
+      const adopted = s.adopted || new Set();
+      const ids = [...s.tabIds].filter((id) => !adopted.has(id));
+      if (ids.length) { try { await chrome.tabs.remove(ids); } catch {} }
+      for (const id of adopted) {
+        tabOwner.delete(id);
+        try { await chrome.tabs.update(id, { autoDiscardable: true }); } catch {}
+      }
       sessions.delete(msg.id);
       persist();
     }
