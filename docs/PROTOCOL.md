@@ -68,7 +68,7 @@ curl -s -X POST localhost:8737/v1/session/$SID/command -H "Authorization: Bearer
 | `console` | `{tabId, limit?}` | `{messages:[{level,text}]}` |
 | `extract` | `{tabId, selector?, format?, maxChars?}` | `{content,truncated,totalChars}` |
 | `activate_tab` | `{tabId}` | `{activated}` — 唯一会抢焦点的命令 |
-| `session_end` | `{closeTabs?}` | `{closedTabs,releasedTabs}` — 只关自己开的,接管来的归还 |
+| `session_end` | `{closeTabs?}` | `{closedTabs,releasedTabs}` — 默认只关自己开的，接管来的归还。closeTabs:false 归还全部页面。部分失败返回 cleanup_incomplete 和剩余编号 |
 | `reload_extension` | — | `{reloading:true}` — 改完扩展代码让它自己重载(归属记录会清空) |
 
 ## 多浏览器路由

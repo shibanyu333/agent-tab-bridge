@@ -35,8 +35,13 @@ async function refresh() {
     btn.textContent = '清理';
     btn.title = '关闭该会话自己开的标签页(接管来的只归还,不关)';
     btn.onclick = async () => {
-      await chrome.runtime.sendMessage({ __atbPopup: true, op: 'end_session', id: s.id });
-      refresh();
+      btn.disabled = true;
+      const status = document.getElementById('profileMessage');
+      try {
+        const result = await chrome.runtime.sendMessage({ __atbPopup: true, op: 'end_session', id: s.id });
+        status.textContent = result?.ok ? '清理完成' : result?.error || '清理未完成';
+      } catch (error) { status.textContent = error.message; }
+      await refresh();
     };
     row.append(dot, name, meta, btn);
     list.append(row);

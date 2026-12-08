@@ -9,3 +9,10 @@ test('errors provide a specific next action without authorizing write retries',(
   assert.equal(errorInfo('bridge 连接断开','browser_snapshot').retrySafe,true);
   assert.equal(errorInfo('element_disabled','browser_evaluate').outcome,'unknown');
 });
+
+test('partial cleanup guides the caller to inspect the remaining tabs', () => {
+  const error = errorInfo('cleanup_incomplete: partial', 'browser_session_end');
+  assert.equal(error.nextAction, 'list_tabs');
+  assert.equal(error.outcome, 'unknown');
+  assert.equal(error.retrySafe, false);
+});

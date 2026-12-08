@@ -353,3 +353,44 @@ test('session cleanup cannot close tabs after its deadline while waiting for a b
   await new Promise((resolve)=>setTimeout(resolve,50));gate.resolve();await waiting;
   const result=await cleanup;assert.equal(result.ok,false);assert.match(result.error,/command_expired/);assert.equal(f.tabs.has(1),true);
 });
+
+test('keeping tabs releases ownership so another session can take over', async (t) => {
+  const f = fixture(); t.after(f.cleanup);
+  f.chrome.windows.create = async () => ({ id: 7, tabs: [f.tabs.get(2)] });
+  const s = f.api.ensureSession('first');
+  await f.api.handlers.open_window(s, { url: 'https://other.invalid' });
+  await f.api.handlers.attach_tab(s, { tabId: 1 });
+  const invalid = await f.cmd('first', 'session_end', { closeTabs: 'false' });
+  assert.match(invalid.error, /invalid_params/);
+  const result = await f.cmd('first', 'session_end', { closeTabs: false });
+  assert.equal(result.ok, true);
+  assert.equal(result.data.closedTabs, 0);
+  assert.equal(result.data.releasedTabs, 2);
+  assert.deepEqual(f.deleted, []);
+  assert.equal(f.api.tabOwner.size, 0);
+  assert.equal((await f.cmd('next', 'attach_tab', { tabId: 2 })).ok, true);
+  assert.equal((await f.cmd('first', 'close_tab', { tabId: 2 })).ok, false);
+});
+
+test('partial cleanup reports the remaining tab and a retry touches only that tab', async (t) => {
+  const f = fixture(); t.after(f.cleanup);
+  const s = f.api.ensureSession('s');
+  for (const id of [1, 2]) {
+    f.chrome.windows.create = async () => ({ id: 7, tabs: [f.tabs.get(id)] });
+    await f.api.handlers.open_window(s, { url: 'https://test.invalid' });
+  }
+  const remove = f.chrome.tabs.remove;
+  f.chrome.tabs.remove = async (id) => {
+    if ([id].flat().includes(2)) throw new Error('Tab cannot be edited');
+    return remove(id);
+  };
+  const partial = await f.cmd('s', 'session_end');
+  assert.equal(partial.ok, false);
+  assert.match(partial.error, /cleanup_incomplete.*2/);
+  assert.deepEqual([...s.tabIds], [2]);
+  assert.deepEqual(f.deleted, [1]);
+  f.chrome.tabs.remove = remove;
+  const retry = await f.cmd('s', 'session_end');
+  assert.equal(retry.data.closedTabs, 1);
+  assert.deepEqual(f.deleted, [1, 2]);
+});

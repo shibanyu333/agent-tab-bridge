@@ -1,6 +1,6 @@
 {
   "name": "agent-tab-bridge",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "让本地 AI agent 并行、后台、互不干扰地控制各自的 Chrome 标签组",
   "type": "module",
   "private": true,

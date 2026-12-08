@@ -175,7 +175,8 @@ async function handleBridgeMessage(m, connection = ws) {
           await Promise.all([...session.tabIds].map((id) => commandQueues.get(id)).filter(Boolean));
           if (m.deadline && Date.now() >= m.deadline) throw new Error('command_expired: 清理等待已过期，未关闭标签；请检查当前页面');
         }
-        return handler(session, m.action === 'batch' ? { ...params, deadline: m.deadline } : params);
+        const timed = m.action === 'batch' || m.action === 'session_end';
+        return handler(session, timed ? { ...params, deadline: m.deadline } : params);
       });
       reply = { type: 'result', id: m.id, ok: true, data, ms: Date.now() - t0 };
     } catch (e) {
@@ -347,13 +348,14 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+function forgetClosedTab(tabId) {
   const sid = tabOwner.get(tabId);
   if (sid == null) return;
   tabOwner.delete(tabId);
   const s = sessions.get(sid);
   if (s) { s.tabIds.delete(tabId); s.adopted?.delete(tabId); persist(); }
-});
+}
+chrome.tabs.onRemoved.addListener(forgetClosedTab);
 
 // console 钩子必须赶在页面脚本之前跑,否则早期日志就丢了。
 // 只注入本会话拥有的标签 —— 用户日常浏览的页面一律不碰。
@@ -810,18 +812,34 @@ const handlers = {
     };
   },
 
-  async session_end(s, { closeTabs = true }) {
-    const adopted = [...s.adopted];
-    let closed = 0;
-    if (closeTabs) {
-      const ids = [...s.tabIds].filter((id) => !s.adopted.has(id)); // 用户自己的页面绝不代关
-      closed = ids.length;
-      if (ids.length) { try { await chrome.tabs.remove(ids); } catch {} }
-    }
-    for (const id of adopted) await releaseTab(s, id);
-    s.groupId = null;
+  async session_end(s, { closeTabs = true, deadline }) {
+    if (typeof closeTabs !== 'boolean') throw new Error('invalid_params: closeTabs 必须为布尔值');
+    const remaining = [];
+    let closedTabs = 0;
+    let releasedTabs = 0;
+    await Promise.all([...s.tabIds].map((id) => enqueue(id, async () => {
+      if (tabOwner.get(id) !== s.id) return;
+      try {
+        if (deadline && Date.now() >= deadline) throw new Error('command_expired');
+        if (!closeTabs || s.adopted.has(id)) {
+          await releaseTab(s, id, s.adopted.has(id));
+          releasedTabs++;
+        } else {
+          await chrome.tabs.remove(id);
+          forgetClosedTab(id);
+          closedTabs++;
+        }
+      } catch (error) {
+        if (/No tab with id/i.test(String(error?.message))) forgetClosedTab(id);
+        else remaining.push(id);
+      }
+    })));
+    if (!s.tabIds.size) s.groupId = null;
     persist();
-    return { closedTabs: closed, releasedTabs: adopted.length };
+    if (remaining.length) {
+      throw new Error(`cleanup_incomplete: 已关闭 ${closedTabs} 页，已归还 ${releasedTabs} 页。未完成的标签：${remaining.join(', ')}。请先用 list_tabs 核对。`);
+    }
+    return { closedTabs, releasedTabs };
   },
 };
 
@@ -857,9 +875,7 @@ async function handlePopup(msg) {
     if (s) {
       await retireSession(s);
       await Promise.all([...s.tabIds].map((id) => commandQueues.get(id)).filter(Boolean));
-      const ids = [...s.tabIds];
-      if (ids.length) { try { await chrome.tabs.remove(ids); } catch {} }
-      persist();
+      await handlers.session_end(s, {});
     }
     return { ok: true };
   }

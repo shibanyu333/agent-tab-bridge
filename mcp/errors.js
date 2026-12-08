@@ -1,5 +1,6 @@
 const READ_ONLY = new Set(['browser_list_browsers', 'browser_bridge_status', 'browser_list_tabs', 'browser_snapshot', 'browser_extract', 'browser_console', 'browser_wait_for']);
 const rules = [
+  [/cleanup_incomplete/, 'cleanup_incomplete', 'list_tabs', '用 browser_list_tabs 核对剩余标签，再重试清理。'],
   [/command_expired/, 'command_expired', 'snapshot', '排队命令未执行；先读取当前页面再安排下一步。'],
   [/stale_reference|元素.*已失效|stale.*uid/i, 'stale_reference', 'snapshot', '重新获取快照，并使用新快照中的 UID。'],
   [/element_disabled/, 'element_disabled', 'wait', '等待控件启用后再读取页面；不要重复点击。'],
@@ -20,7 +21,7 @@ export function errorInfo(error, toolName) {
   const message = String(error?.message || error);
   const rule = rules.find(([pattern]) => pattern.test(message));
   const [, code = 'operation_failed', nextAction = 'inspect_result', recovery = '检查当前页面与操作结果，再决定是否继续。'] = rule || [];
-  const rejected = !!rule && !['operation_interrupted', 'input_not_applied'].includes(code);
+  const rejected = !!rule && !['operation_interrupted', 'input_not_applied', 'cleanup_incomplete'].includes(code);
   return { code, message, nextAction, recovery,
     retrySafe: READ_ONLY.has(toolName), outcome: rejected && toolName !== 'browser_evaluate' ? 'not_started' : 'unknown' };
 }

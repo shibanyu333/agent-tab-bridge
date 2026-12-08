@@ -40,13 +40,22 @@ Start your MCP client (or `npm run bridge`). The extension connects automaticall
 claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 
-**Codex / Cursor / any MCP client:**
+**Codex** (run from the repository directory)
+```bash
+codex mcp add tab-bridge -- node "$PWD/mcp/index.js"
+codex mcp get tab-bridge
+```
+Start a new Codex chat and call `browser_list_browsers` to verify the extension is online. The MCP server exposes the tools directly. The companion skill is optional.
+
+**Clients that accept JSON MCP configuration**
 ```json
 { "mcpServers": { "tab-bridge": { "command": "node",
-  "args": ["/Users/shibanyu/project/agent-tab-bridge/mcp/index.js"],
+  "args": ["/absolute/path/to/agent-tab-bridge/mcp/index.js"],
   "env": { "AGENT_NAME": "codex" } } } }
 ```
 `AGENT_NAME` sets the tab-group name (defaults to the client's name).
+
+In v0.6.2, `browser_session_end {closeTabs:false}` keeps pages open and releases them for another agent. If Chrome refuses to close a tab, cleanup reports the remaining tab IDs. Use `browser_list_tabs` to inspect them.
 
 ## Upgrade to v0.4.1
 
@@ -193,13 +202,22 @@ cd ~/project/agent-tab-bridge && npm install
 claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 
-**Codex / Cursor 等**（通用 MCP 配置）：
+**Codex**（在仓库根目录执行）
+```bash
+codex mcp add tab-bridge -- node "$PWD/mcp/index.js"
+codex mcp get tab-bridge
+```
+在新聊天中调用 `browser_list_browsers` 可确认扩展在线。MCP 服务直接提供工具，配套 Skill 可按需安装。
+
+**使用 JSON 配置 MCP 的客户端**
 ```json
 { "mcpServers": { "tab-bridge": { "command": "node",
-  "args": ["/Users/shibanyu/project/agent-tab-bridge/mcp/index.js"],
+  "args": ["/absolute/path/to/agent-tab-bridge/mcp/index.js"],
   "env": { "AGENT_NAME": "codex" } } } }
 ```
 `AGENT_NAME` 决定标签组的名字（不填则用客户端名）。
+
+从 v0.6.2 开始，`browser_session_end {closeTabs:false}` 保留页面并归还全部标签，另一会话可直接接管。如果 Chrome 拒绝关闭某些标签，清理会返回剩余编号，可通过 `browser_list_tabs` 核对。
 
 ## 升级到 v0.4.1
 

@@ -122,7 +122,16 @@ try {
   }
   await mcpCall('browser_snapshot', { tabId: batchTab.tabId });
   assert.deepEqual(await worker.evaluate(() => globalThis.activated), []);
-  await mcpCall('browser_session_end', {});
+  const kept = JSON.parse(await mcpCall('browser_session_end', { closeTabs: false }));
+  assert.equal(kept.closedTabs, 0);
+  assert.equal(kept.releasedTabs, 1);
+  assert.deepEqual(JSON.parse(await mcpCall('browser_list_tabs', {})).tabs, []);
+  const handoff = await cmd('attach_tab', { tabId: batchTab.tabId });
+  assert.equal(handoff.adopted, true);
+  assert.match((await cmd('extract', { tabId: batchTab.tabId })).content, /Submitted/);
+  await cmd('detach_tab', { tabId: batchTab.tabId });
+  assert.deepEqual(await worker.evaluate(() => globalThis.activated), []);
+  console.log('PASS: a second session can adopt the kept page and read its submitted state without switching tabs');
   await mcpClient.close(); mcpClient = null;
   console.log('PASS: one real MCP batch fills, submits, waits and reads the result in 4 ordered steps');
 

@@ -459,7 +459,7 @@ browserTool(
 browserTool(
   'browser_session_end',
   '清理本会话:关闭本 agent 自己打开的标签页及其分组;接管来的用户标签页只归还、不关闭。',
-  { closeTabs: z.boolean().optional().describe('默认 true') },
+  { closeTabs: z.boolean().optional().describe('默认关闭本会话创建的标签。传 false 保留页面并归还所有标签。') },
   run(async (a) => text(await cmd('session_end', a)))
 );
 
