@@ -104,6 +104,14 @@ try {
     chrome.tabs.onActivated.addListener(({ tabId }) => globalThis.activated.push(tabId));
   });
   const batchTab = JSON.parse(await mcpCall('browser_open_tab', { url: base, snapshot: true }));
+  const lookup = JSON.parse(await mcpCall('browser_open_tab', { url: base + '/complex' }));
+  assert.match(await mcpCall('browser_extract', { tabId: lookup.tabId }), /Save campaign/);
+  await mcpCall('browser_close_tab', { tabId: lookup.tabId });
+  const remaining = JSON.parse(await mcpCall('browser_list_tabs', {})).tabs;
+  assert.deepEqual(remaining.map((tab) => tab.tabId), [batchTab.tabId]);
+  const stillOpen = await worker.evaluate(async (id) => (await chrome.tabs.query({})).some((tab) => tab.id === id), lookup.tabId);
+  assert.equal(stillOpen, false);
+  console.log('PASS: completed lookup closed while the session continues on its original form');
   const batchSnap = batchTab.snapshot.text;
   const batchInput = batchSnap.match(/\[([^\]]+)\] input\(text\)/)[1];
   const batchSubmit = batchSnap.match(/\[([^\]]+)\] button "Submit"/)[1];

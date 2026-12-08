@@ -6,7 +6,7 @@ Control your local Chrome from Codex, Claude Code or another MCP client. An agen
 
 ![Agent Tab Bridge extension popup in a test profile, showing two Catalog tabs and one Reports tab](docs/images/extension-overview.png)
 
-The MCP server sends commands through a local bridge to the Chrome extension. Operations on one tab run in order. Independent tabs can work concurrently. Use a scoped snapshot to find controls, batch a known sequence of actions, then read the result. Default screenshots preserve the selected tab.
+The MCP server sends commands through a local bridge to the Chrome extension. Operations on one tab run in order. Independent tabs can work concurrently. Use a scoped snapshot to find controls, batch a known sequence of actions, then read the result. Default screenshots preserve the selected tab. Once a lookup is complete, the agent closes its temporary tab or releases the page it adopted. Pending work and pages requested for handoff stay open.
 
 ### Local benchmark
 
@@ -172,7 +172,7 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the WS/REST protocol (for non-MCP c
 <a name="中文说明"></a>
 # 中文说明
 
-Agent Tab Bridge 让 Codex、Claude Code 等 MCP 客户端操作本机 Chrome。Agent 可以接管已经登录、表单填到一半的页面，也可以在后台打开新标签。每个会话单独管理标签归属。MCP 服务通过本地桥接进程与 Chrome 扩展通信。
+Agent Tab Bridge 让 Codex、Claude Code 等 MCP 客户端操作本机 Chrome。Agent 可以接管已经登录、表单填到一半的页面，也可以在后台打开新标签。每个会话单独管理标签归属。MCP 服务通过本地桥接进程与 Chrome 扩展通信。Agent 查完一页就关闭自己开的临时标签，接管来的页面用完即归还。正在提交、下载、保有待用草稿或需要留给你查看的页面会保留。
 
 ![测试配置中的真实扩展面板，Catalog 会话管理两个标签，Reports 会话管理一个标签](docs/images/extension-overview.png)
 

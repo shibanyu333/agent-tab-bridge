@@ -27,6 +27,12 @@ Use DOM reads for background work. On `tab_inactive` or `window_minimized`, cont
 
 A site can open its own popup during a click. If ordinary navigation to a known link is all that is needed, use `browser_open_tab`. For workflows that require the site's popup handshake, preserve its normal interaction.
 
+## Clean up as you go
+
+Close each agent-created tab with `browser_close_tab` as soon as its current work is done. For a lookup, capture the needed result and source URL, then close the tab before moving on. Reopen by URL if needed later. In a parallel task, clean up each tab as its branch finishes.
+
+Keep a tab while a submission or download is pending, while it holds needed unsaved state, or when the user wants the page left open for inspection or handoff. If ownership is unclear, use the session’s `browser_list_tabs` result: release an adopted page with `browser_detach_tab`; close an agent-created page with `browser_close_tab`. Use `browser_session_end` for remaining tabs at the end.
+
 ## Hand back the page
 
 - `browser_detach_tab` returns an adopted tab to the user.
