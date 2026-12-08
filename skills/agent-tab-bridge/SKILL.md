@@ -1,0 +1,36 @@
+---
+name: agent-tab-bridge
+description: Operate Chrome tabs through the Agent Tab Bridge browser_* MCP tools. Use for tasks that need an existing signed-in page, background form interaction, scoped DOM reads, or concurrent work across independent tabs or Chrome profiles.
+---
+
+# Agent Tab Bridge
+
+Use the registered MCP tools to work in the user's local Chrome profile. The extension tracks which session owns each tab.
+
+## Find the page
+
+- Call `browser_list_browsers` when multiple profiles may be online. Carry the chosen `browserId` through related calls. A tab ID is local to its profile.
+- For a page the user already has open, find it with `browser_list_tabs {all:true, match:"…"}`. Inspect the title, URL, owner and current selection. Use `browser_attach_tab {tabId, snapshot:true}` to keep its navigation and form state.
+- For a new page, `browser_open_tab {url, snapshot:true}` opens it in the background and returns the first snapshot. If the result includes a tab ID and a snapshot error, retry the read on that ID.
+
+## Read and act
+
+- Use `browser_snapshot` to locate controls. On a large page, set `selector` to the relevant form or panel and `interactiveOnly:true` when only controls are needed. For text or table contents, use `browser_extract` with a selector.
+- Copy element UIDs from the latest snapshot for that tab. Refresh them after navigation or a change to the target controls. Taking another snapshot invalidates earlier UIDs.
+- Use `browser_fill_form` for several fields and `browser_submit_form` when the site uses native form submission. Verify the site's response with `browser_wait_for` and an extract or snapshot. A dispatched click alone does not establish success.
+- For 1–20 known steps on one tab, use `browser_batch`. For example, fill the form, submit, wait for the result and extract it. Put any new snapshot after steps that use existing UIDs. On a partial failure, inspect the result and failed step before retrying a write.
+- Independent tabs can run concurrently. Keep dependent operations on the same tab in order. For separate profiles specify `browserId` on each call.
+
+## Keep the user's selection
+
+Use DOM reads for background work. On `tab_inactive` or `window_minimized`, continue with snapshot or extract. When a fresh task requires repeated pixel captures, `browser_open_window {url, focused:false}` gives the page its own selected tab in an unfocused window. Full-page capture scrolls the target page. Use visible tab switching or temporary window restoration only when the user explicitly permits that change.
+
+A site can open its own popup during a click. If ordinary navigation to a known link is all that is needed, use `browser_open_tab`. For workflows that require the site's popup handshake, preserve its normal interaction.
+
+## Hand back the page
+
+- `browser_detach_tab` returns an adopted tab to the user.
+- `browser_session_end` closes agent-created tabs and releases adopted ones. In v0.6.2+, `{closeTabs:false}` leaves all pages open and releases ownership so another session can adopt them.
+- On `cleanup_incomplete`, list remaining tabs before retrying. On a disconnect after a write, inspect the page before resubmitting.
+
+If the tools are missing, check the MCP registration in the client. If the tools exist but Chrome is offline, check the extension popup and `browser_bridge_status`. Installation commands and protocol details are in the [public project](https://github.com/shibanyu333/agent-tab-bridge).

@@ -1,26 +1,34 @@
 # Agent Tab Bridge
 
-Let any local AI agent (Claude Code, Codex CLI, Cursor…) drive Chrome **in parallel, in the background, without stepping on each other** — one colored tab group per agent, like the official Codex browser extension. **No `chrome.debugger`, so no "started debugging this browser" banner, ever.**
+[中文说明](#中文说明) · [Installation](#install-3-steps) · [Agent skill](skills/agent-tab-bridge/SKILL.md) · [Protocol](docs/PROTOCOL.md)
 
-*[中文说明见下方](#中文说明)*
+Control your local Chrome from Codex, Claude Code or another MCP client. An agent can pick up an already-open page with its sign-in and form state, or open a background tab for a new task. Each session tracks the tabs it owns.
 
-```
-Claude Code ─MCP─┐
-Codex CLI   ─MCP─┤                     ┌─ group "claude" (blue)  tab tab
-scripts/REST─────┼→ bridge :8737 ─WS→ extension ─→ ├─ group "codex" (green)  tab
-                 │  (local daemon)      (your Chrome)  └─ your own tabs (never touched)
-```
+![Agent Tab Bridge extension popup in a test profile, showing two Catalog tabs and one Reports tab](docs/images/extension-overview.png)
 
-- **One agent = one session = one colored, named tab group.** Commands only affect tabs that session opened; sessions are fully isolated.
-- **True parallelism**: concurrent across tabs and sessions (unlike the single-connection, serial chrome-devtools MCP).
-- **Background by default**: every tab opens with `active:false`, never stealing your focus (one caveat under *Screenshots*).
-- **No debugger banner**: v0.2.0 dropped `chrome.debugger` entirely. Screenshot, `evaluate`, and console capture now use ordinary extension APIs — Chrome never shows the yellow "an external app is debugging this browser" bar.
+The MCP server sends commands through a local bridge to the Chrome extension. Operations on one tab run in order. Independent tabs can work concurrently. Use a scoped snapshot to find controls, batch a known sequence of actions, then read the result. Default screenshots preserve the selected tab.
+
+### Local benchmark
+
+![Median local MCP timings for full and scoped snapshots, four calls and one batch, and serial and concurrent reads across four tabs](docs/images/local-benchmark.png)
+
+| Task | Baseline | Optimized |
+|---|---:|---:|
+| Find form controls on a 1,000-row page | Full snapshot · 7.6 ms · 29,136 characters | Form controls only · 0.7 ms · 259 characters |
+| Fill, click, wait and read the result | Four MCP calls · 2.5 ms | One batch · 1.7 ms |
+| Read four tabs with a 200 ms response delay each | Serial · 817.9 ms | Concurrent · 206.9 ms |
+
+One v0.6.2 run on a local fixture in headless Chrome for Testing. Each pair was warmed up, then run in alternating order for 21, 31 and 5 rounds respectively. The table reports median client-call time, excluding model inference. Chrome recorded zero tab activations during the measured workflow. Site performance and machine load affect the timings.
+
+After installing dependencies, run `npx playwright install chromium` and `node scripts/benchmark.js` to repeat the measurements in a temporary Chrome profile.
 
 ## Install (3 steps)
 
 ### 1. Dependencies
 ```bash
-cd ~/project/agent-tab-bridge && npm install
+git clone https://github.com/shibanyu333/agent-tab-bridge.git
+cd agent-tab-bridge
+npm ci
 ```
 
 ### 2. Load the extension into Chrome
@@ -29,7 +37,7 @@ cd ~/project/agent-tab-bridge && npm install
 1. Open `chrome://extensions/`
 2. Turn on **Developer mode** (top right)
 3. Click **Load unpacked**
-4. Select the folder: `~/project/agent-tab-bridge/extension`
+4. Select the folder: `extension/` inside the cloned repository
 
 Start your MCP client (or `npm run bridge`). The extension connects automatically without a pairing key; **● 已连接本地桥** means success.
 
@@ -37,7 +45,7 @@ Start your MCP client (or `npm run bridge`). The extension connects automaticall
 
 **Claude Code:**
 ```bash
-claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
+claude mcp add tab-bridge -- node "$PWD/mcp/index.js"
 ```
 
 **Codex** (run from the repository directory)
@@ -45,7 +53,7 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 codex mcp add tab-bridge -- node "$PWD/mcp/index.js"
 codex mcp get tab-bridge
 ```
-Start a new Codex chat and call `browser_list_browsers` to verify the extension is online. The MCP server exposes the tools directly. The companion skill is optional.
+Start a new Codex chat and call `browser_list_browsers` to verify the extension is online. The MCP server exposes the tools directly. For guidance on profiles, batching and tab handoff, install the optional [Agent Tab Bridge skill](skills/agent-tab-bridge/SKILL.md). With Codex, ask `$skill-installer` to install `skills/agent-tab-bridge` from `shibanyu333/agent-tab-bridge`.
 
 **Clients that accept JSON MCP configuration**
 ```json
@@ -164,25 +172,27 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the WS/REST protocol (for non-MCP c
 <a name="中文说明"></a>
 # 中文说明
 
-让本地任意 AI agent 工具（Claude Code、Codex CLI、Cursor…）**并行、后台、互不干扰**地控制 Chrome —— 每个 agent 一个彩色标签组，像 Codex 官方浏览器插件那样。**不使用 `chrome.debugger`，因此永远不会出现"正在调试此浏览器"横条。**
+Agent Tab Bridge 让 Codex、Claude Code 等 MCP 客户端操作本机 Chrome。Agent 可以接管已经登录、表单填到一半的页面，也可以在后台打开新标签。每个会话单独管理标签归属。MCP 服务通过本地桥接进程与 Chrome 扩展通信。
 
-```
-Claude Code ─MCP─┐
-Codex CLI   ─MCP─┤                    ┌─ 组"claude"(蓝) tab tab
-脚本/REST   ─────┼→ bridge :8737 ─WS→ 扩展 ─→ ├─ 组"codex"(绿)  tab
-                 │  (本地守护进程)     (你的Chrome) └─ 你自己的标签(不碰)
-```
+![测试配置中的真实扩展面板，Catalog 会话管理两个标签，Reports 会话管理一个标签](docs/images/extension-overview.png)
 
-- **一个 agent = 一个会话 = 一个彩色命名标签组**；命令只作用于本会话打开的标签，跨会话零干扰。
-- **真并行**：跨标签 / 跨会话并发执行（不同于单连接串行的 chrome-devtools MCP）。
-- **后台运行**：所有标签 `active:false` 打开，不抢你的焦点（唯一例外见下方"截图"）。
-- **无调试横条**：v0.2.0 彻底移除了 `chrome.debugger`。截图、`evaluate`、console 捕获改用普通扩展 API，Chrome 不再弹出那条黄色"外部应用正在调试"提示。
+### 本机性能实测
+
+| 场景 | 常规调用 | 优化调用 |
+|---|---:|---:|
+| 在 1,000 行表格里定位表单 | 整页快照 7.6 ms，29,136 字符 | 局部控件快照 0.7 ms，259 字符 |
+| 填写、点击、等待、读取结果 | 四次 MCP 调用 2.5 ms | 一次批量调用 1.7 ms |
+| 四个标签各等 200 ms 响应 | 串行 817.9 ms | 并行 206.9 ms |
+
+以上是 v0.6.2 在独立 Chrome for Testing 配置和本地测试页上的一次测量。三组场景预热后，分别交替运行 21、31、5 轮，取 MCP 客户端耗时中位数，测量范围不含模型推理。该轮记录到 0 次标签激活。安装依赖后，执行 `npx playwright install chromium` 和 `node scripts/benchmark.js` 可在临时配置中复测。
 
 ## 安装（三步）
 
 ### 1. 装依赖
 ```bash
-cd ~/project/agent-tab-bridge && npm install
+git clone https://github.com/shibanyu333/agent-tab-bridge.git
+cd agent-tab-bridge
+npm ci
 ```
 
 ### 2. 加载扩展到 Chrome
@@ -191,7 +201,7 @@ cd ~/project/agent-tab-bridge && npm install
 1. 地址栏打开 `chrome://extensions/`
 2. 右上角打开 **开发者模式**
 3. 点 **加载已解压的扩展程序**
-4. 选择目录：`~/project/agent-tab-bridge/extension`
+4. 选择刚克隆仓库里的 `extension/` 目录
 
 启动 MCP 客户端（或运行 `npm run bridge`）后，扩展会自动连接，无需输入密钥。看到 **● 已连接本地桥** 即成功。
 
@@ -199,7 +209,7 @@ cd ~/project/agent-tab-bridge && npm install
 
 **Claude Code：**
 ```bash
-claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
+claude mcp add tab-bridge -- node "$PWD/mcp/index.js"
 ```
 
 **Codex**（在仓库根目录执行）
@@ -207,7 +217,7 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 codex mcp add tab-bridge -- node "$PWD/mcp/index.js"
 codex mcp get tab-bridge
 ```
-在新聊天中调用 `browser_list_browsers` 可确认扩展在线。MCP 服务直接提供工具，配套 Skill 可按需安装。
+在新聊天中调用 `browser_list_browsers` 可确认扩展在线。MCP 服务直接提供工具，[配套 Skill](skills/agent-tab-bridge/SKILL.md) 提供多配置、批量操作和标签交接的用法。可在 Codex 中输入「用 $skill-installer 从 shibanyu333/agent-tab-bridge 安装 skills/agent-tab-bridge」。
 
 **使用 JSON 配置 MCP 的客户端**
 ```json
