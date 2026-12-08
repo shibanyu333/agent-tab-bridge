@@ -1,21 +1,28 @@
 // Agent Tab Bridge — content script(isolated world,按需注入)
 // uid 快照 + click/fill/extract/wait_for 等 DOM 操作;不动页面样式,零打扰
 (() => {
-  if (window.__atbInstalled) return;
-  window.__atbInstalled = true;
+  const CONTENT_VERSION = chrome.runtime.getManifest?.().version || 'test';
+  const previousHandler = window.__atbMessageHandler;
+  if (window.__atbInstalled === CONTENT_VERSION && previousHandler && chrome.runtime.onMessage.hasListener?.(previousHandler)) return;
+  if (previousHandler) { try { chrome.runtime.onMessage.removeListener?.(previousHandler); } catch {} }
+  window.__atbInstalled = CONTENT_VERSION;
 
   let uidSeq = 0;
+  let snapshotSeq = 0;
+  const documentId = [...crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16)).join('-');
   const els = new Map(); // uid -> WeakRef<Element>
   const ops = {};
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const messageHandler = (msg, _sender, sendResponse) => {
     if (!msg || !msg.__atb) return;
     Promise.resolve()
       .then(() => (ops[msg.op] ? ops[msg.op](msg) : Promise.reject(new Error('unknown op: ' + msg.op))))
       .then((data) => sendResponse({ ok: true, data }))
       .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
     return true; // 异步响应
-  });
+  };
+  window.__atbMessageHandler = messageHandler;
+  chrome.runtime.onMessage.addListener(messageHandler);
 
   function getEl(uid) {
     const el = els.get(uid)?.deref();
@@ -38,16 +45,36 @@
 
   function isInteractive(el) {
     const tag = el.tagName.toLowerCase();
-    if (INTERACTIVE_TAGS.has(tag)) return tag !== 'a' || el.hasAttribute('href');
+    if (INTERACTIVE_TAGS.has(tag) && (tag !== 'a' || el.hasAttribute('href'))) return true;
     const role = el.getAttribute('role');
     if (role && INTERACTIVE_ROLES.has(role)) return true;
-    if (el.hasAttribute('onclick') || el.isContentEditable) return true;
+    if (el.hasAttribute('onclick') || typeof el.onclick === 'function' || el.isContentEditable) return true;
     const ti = el.getAttribute('tabindex');
     if (ti != null && Number(ti) >= 0) return true;
+    // Delegated framework handlers are not exposed as onclick. A pointer cursor
+    // is a useful, conservative fallback; don't repeat it on inheriting children.
+    const view = el.ownerDocument.defaultView;
+    if (view?.getComputedStyle(el).cursor === 'pointer' && accName(el)) {
+      const parent = el.parentElement || el.getRootNode()?.host;
+      if (!parent || view.getComputedStyle(parent).cursor !== 'pointer') return true;
+    }
     return false;
   }
 
-  function accName(el) {
+  function hidesSubtree(el) {
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    const style = el.ownerDocument.defaultView?.getComputedStyle(el);
+    if (!style) return false;
+    if (style.display === 'none' || style.visibility === 'hidden' ||
+      style.visibility === 'collapse' || style.contentVisibility === 'hidden' || style.opacity === '0') return true;
+    // Collapsed clipped panels really do hide their contents; zero-sized
+    // overflow:visible wrappers and display:contents containers do not.
+    const rect = el.getBoundingClientRect();
+    return style.display !== 'contents' && ((rect.height === 0 && ['hidden', 'clip'].includes(style.overflowY)) ||
+      (rect.width === 0 && ['hidden', 'clip'].includes(style.overflowX)));
+  }
+
+  function rawAccName(el) {
     const aria = el.getAttribute('aria-label');
     if (aria) return aria;
     const lb = el.getAttribute('aria-labelledby');
@@ -62,35 +89,43 @@
     return el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '';
   }
 
+  function accName(el) {
+    return String(rawAccName(el)).trim().replace(/\s+/g, ' ').slice(0, 80);
+  }
+
   function descr(el) {
     const tag = el.tagName.toLowerCase();
-    const uid = 'e' + (++uidSeq);
+    const uid = `e${documentId}_${snapshotSeq}_${++uidSeq}`;
     els.set(uid, new WeakRef(el));
     let kind = tag;
     if (tag === 'input') kind = `input(${el.type || 'text'})`;
     const role = el.getAttribute('role');
-    if (role) kind += ` role=${role}`;
+    if (role) kind += ` role=${role.slice(0, 80)}`;
     let line = `[${uid}] ${kind} "${accName(el).replace(/"/g, "'")}"`;
     if (tag === 'a') {
       const href = el.getAttribute('href') || '';
+      const target = el.getAttribute('target') ?? el.ownerDocument.querySelector('base[target]')?.target;
+      if (target?.toLowerCase() === '_blank') line += ' target=_blank';
       if (href && !href.startsWith('javascript:')) line += ` href=${href.slice(0, 120)}`;
     }
     if (tag === 'input' || tag === 'textarea') {
       const type = (el.type || '').toLowerCase();
       if (type === 'file') {
-        line += ` name=${el.name || '?'}${el.multiple ? ' [可多选]' : ''}`;
+        line += ` name=${(el.name || '?').slice(0, 80)}${el.multiple ? ' [可多选]' : ''}`;
         if (!isVisible(el)) line += ' [视觉隐藏,但可用 upload_file 直接投喂]';
       } else {
-        const v = type === 'password' ? '•••' : String(el.value ?? '').slice(0, 100);
+        const v = ['password', 'hidden'].includes(type) ? '[redacted]' : String(el.value ?? '').slice(0, 100);
         line += ` value="${v}"`;
         if (type === 'checkbox' || type === 'radio') line += el.checked ? ' ✓checked' : '';
-        if (type === 'hidden') line += ` name=${el.name || '?'} [hidden]`;
+        if (type === 'hidden') line += ` name=${(el.name || '?').slice(0, 80)} [hidden]`;
       }
     }
     if (tag === 'select') {
-      line += ` selected="${el.selectedOptions?.[0]?.label || ''}" options=${el.options.length}`;
+      line += ` selected="${(el.selectedOptions?.[0]?.label || '').slice(0, 80)}" options=${el.options.length}`;
     }
-    if (el.disabled) line += ' [disabled]';
+    if (el.disabled || el.matches(':disabled')) line += ' [disabled]';
+    if (el.readOnly) line += ' [readonly]';
+    if (el.getAttribute('aria-disabled') === 'true') line += ' [aria-disabled]';
     return line;
   }
 
@@ -103,16 +138,18 @@
     return t === 'hidden' || t === 'file';
   }
 
-  ops.snapshot = ({ maxChars = 30000, selector }) => {
+  ops.snapshot = ({ maxChars = 30000, selector, interactiveOnly = false }) => {
     uidSeq = 0;
+    snapshotSeq++;
     els.clear();
     const root = selector ? document.querySelector(selector) : document.body;
     if (!root) throw new Error(`选择器无匹配: ${selector}`);
-    const lines = [`url: ${location.href}`, `title: ${document.title}`];
+    const lines = [`url: ${location.href.slice(0, 2048)}`, `title: ${document.title.slice(0, 200)}`];
     if (selector) lines.push(`scope: ${selector}`);
     lines.push('');
     let budget = maxChars;
     let truncated = false;
+    const visited = new WeakSet();
 
     const push = (depth, text) => {
       if (budget <= 0) { truncated = true; return; }
@@ -121,55 +158,78 @@
       budget -= l.length + 1;
     };
 
-    const walk = (node, depth) => {
-      if (budget <= 0) { truncated = true; return; }
+    const walkChildren = (node, depth, suppressText = false) => {
       for (let child = node.firstChild; child; child = child.nextSibling) {
         if (budget <= 0) { truncated = true; return; }
-        if (child.nodeType === Node.TEXT_NODE) {
-          const t = child.textContent.replace(/\s+/g, ' ').trim();
-          if (t && t.length > 1) push(depth, `text "${t.slice(0, 200)}"`);
-          continue;
-        }
-        if (child.nodeType !== Node.ELEMENT_NODE) continue;
-        const el = child;
-        const tag = el.tagName.toLowerCase();
-        if (SKIP_TAGS.has(tag)) continue;
-        if (el.getAttribute('aria-hidden') === 'true' && !isFormField(el)) continue;
-        if (!isVisible(el)) {
-          if (isFormField(el)) push(depth, descr(el));
-          continue;
-        }
-
-        if (tag === 'iframe' || tag === 'frame') {
-          let idoc = null;
-          try { idoc = el.contentDocument; } catch {}
-          if (idoc && idoc.body) {
-            push(depth, `-- iframe src=${(el.src || '').slice(0, 100)} --`);
-            walk(idoc.body, depth + 1);
-          } else {
-            push(depth, `iframe(跨域不可读) src=${(el.src || '').slice(0, 100)}`);
-          }
-          continue;
-        }
-        if (/^h[1-6]$/.test(tag)) {
-          push(depth, `${tag} "${(el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120)}"`);
-          continue;
-        }
-        if (tag === 'img') {
-          const alt = el.getAttribute('alt');
-          if (alt) push(depth, `img "${alt.slice(0, 80)}"`);
-          continue;
-        }
-        if (isInteractive(el)) {
-          push(depth, descr(el));
-          continue; // 交互元素文本已并入名称,不再下钻
-        }
-        walk(el, depth); // 匿名容器不增加缩进,保持树浅
-        if (el.shadowRoot) walk(el.shadowRoot, depth);
+        visit(child, depth, suppressText);
       }
     };
 
-    walk(root, 0);
+    const visit = (node, depth, suppressText = false) => {
+      if (budget <= 0) { truncated = true; return; }
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (!interactiveOnly && !suppressText) {
+          const t = node.textContent.replace(/\s+/g, ' ').trim();
+          if (t && t.length > 1) push(depth, `text "${t.slice(0, 200)}"`);
+        }
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      if (visited.has(el)) return;
+      visited.add(el);
+      const tag = el.tagName.toLowerCase();
+      if (SKIP_TAGS.has(tag)) return;
+      if (hidesSubtree(el)) {
+        if (isFormField(el)) push(depth, descr(el));
+        for (const field of el.querySelectorAll('input[type="hidden"], input[type="file"]')) {
+          if (budget <= 0) { truncated = true; break; }
+          push(depth, descr(field));
+        }
+        return;
+      }
+
+      if (tag === 'iframe' || tag === 'frame') {
+        let idoc = null;
+        try { idoc = el.contentDocument; } catch {}
+        if (idoc?.body) {
+          push(depth, `-- iframe src=${(el.src || '').slice(0, 100)} --`);
+          visit(idoc.body, depth + 1);
+        } else push(depth, `iframe(跨域不可读) src=${(el.src || '').slice(0, 100)}`);
+        return;
+      }
+      let describesText = false;
+      if (isVisible(el) || isFormField(el)) {
+        if (isInteractive(el)) {
+          push(depth, descr(el));
+          describesText = true;
+        } else if (!interactiveOnly && /^h[1-6]$/.test(tag)) {
+          push(depth, `${tag} "${(el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120)}"`);
+          describesText = true;
+        } else if (!interactiveOnly && tag === 'img') {
+          const alt = el.getAttribute('alt');
+          if (alt) push(depth, `img "${alt.slice(0, 80)}"`);
+        }
+      }
+      // No render box does not mean hidden: display:contents, shadow hosts and
+      // zero-sized wrappers may contain visible controls. Also inspect nested
+      // controls inside focusable containers instead of stopping at their UID.
+      walkChildren(el, depth, suppressText || describesText);
+      if (el.shadowRoot) walkChildren(el.shadowRoot, depth, suppressText || describesText);
+    };
+
+    // Portals are commonly appended after a large admin navigation tree. Read
+    // visible dialogs first so a small token budget still includes their actions.
+    if (!selector) {
+      const dialogs = [...document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]')]
+        .filter((el) => isVisible(el) && !hidesSubtree(el));
+      for (const dialog of dialogs.reverse()) {
+        push(0, `-- dialog "${accName(dialog)}" --`);
+        visit(dialog, 0);
+      }
+    }
+    // Include a scoped root when it is itself the requested button/input.
+    visit(root, 0);
     if (truncated) {
       lines.push(
         `\n⚠️ 快照在 ${maxChars} 字符处被截断,后面的元素全部没抓到 —— 你要找的表单/按钮很可能就在被砍掉的部分里,` +
@@ -177,15 +237,42 @@
         `\n   改法:传 selector 只抓目标区域(如 selector:"#col-left"、"form#addtag"、"#wpbody-content"),或调大 maxChars。`
       );
     }
-    return { text: lines.join('\n'), elements: uidSeq, truncated };
+    return { text: lines.join('\n'), elements: uidSeq, truncated, contentVersion: CONTENT_VERSION };
   };
 
   // ---------- 交互 ----------
-  function fireP(el, type) {
+  function assertEnabled(el) {
+    if (el.matches(':disabled, [aria-disabled="true"]') || el.closest('[inert], [aria-disabled="true"]')) {
+      throw new Error('element_disabled: 控件当前不可操作，请等待启用或重新读取页面');
+    }
+  }
+
+  function assertWritable(el) {
+    assertEnabled(el);
+    if (el.readOnly) throw new Error('element_readonly: 字段为只读，未修改内容');
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' && el.type === 'file') throw new Error('element_not_editable: 文件控件请使用 browser_upload_file');
+    if (!['input', 'textarea', 'select'].includes(tag) && !el.isContentEditable) throw new Error('element_not_editable: 请选择可填写控件');
+  }
+
+  function assertClickable(el) {
+    assertEnabled(el);
+    if (!isVisible(el) || el.closest('[inert]')) throw new Error('element_hidden: 控件当前不可见，请重新读取页面');
+    const doc = el.ownerDocument;
+    const view = doc.defaultView;
+    const r = el.getBoundingClientRect();
+    const x = Math.max(0, Math.min(view.innerWidth - 1, r.x + r.width / 2));
+    const y = Math.max(0, Math.min(view.innerHeight - 1, r.y + r.height / 2));
+    const root = el.getRootNode();
+    const hit = (root.elementFromPoint ? root : doc).elementFromPoint(x, y);
+    if (!hit || (hit !== el && !el.contains(hit))) throw new Error('element_obscured: 控件被其他内容遮挡，请先处理弹窗或重新读取页面');
+  }
+
+  function fireP(el, type, detail = 1) {
     const r = el.getBoundingClientRect();
     const init = {
       bubbles: true, cancelable: true, composed: true, view: window,
-      clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, button: 0, detail: 1,
+      clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, button: 0, detail,
     };
     el.dispatchEvent(
       type.startsWith('pointer')
@@ -196,13 +283,20 @@
 
   ops.click = ({ uid, dblClick }) => {
     const el = getEl(uid);
+    assertEnabled(el);
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    assertClickable(el);
     ['pointerover', 'mouseover', 'pointerdown', 'mousedown'].forEach((t) => fireP(el, t));
     el.focus?.();
     ['pointerup', 'mouseup'].forEach((t) => fireP(el, t));
     el.click();
-    if (dblClick) fireP(el, 'dblclick');
-    return { clicked: uid, tag: el.tagName.toLowerCase() };
+    if (dblClick) {
+      if (!el.isConnected) return { clicked: uid, status: 'first_click_only', note: '首次点击后控件已移除；请读取当前页面，不重复操作' };
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach((t) => fireP(el, t, 2));
+      el.click();
+      fireP(el, 'dblclick', 2);
+    }
+    return { clicked: uid, tag: el.tagName.toLowerCase(), status: 'dispatched', note: '点击已触发；请读取页面反馈确认结果' };
   };
 
   ops.hover = ({ uid }) => {
@@ -213,22 +307,32 @@
   };
 
   function fillEl(el, text) {
+    assertWritable(el);
     const tag = el.tagName.toLowerCase();
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    if (el.type !== 'hidden') assertClickable(el);
     el.focus?.();
     if (tag === 'input' || tag === 'textarea') {
       const type = (el.type || '').toLowerCase();
       if (type === 'checkbox' || type === 'radio') {
+        if (![true, false, 'true', 'false', 'checked', 'unchecked', '1', '0'].includes(text)) throw new Error('invalid_params: 勾选状态须为 true/false');
         const want = text === true || text === 'true' || text === 'checked' || text === '1';
+        if (type === 'radio' && el.checked && !want) throw new Error('fill_not_applied: 单选按钮不能通过点击取消，请选择同组的其他选项');
         if (el.checked !== want) el.click();
+        if (el.checked !== want) throw new Error('fill_not_applied: 页面阻止了状态修改，请读取当前状态');
         return { filled: true, checked: el.checked };
       }
       const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      const previousValue = el.value;
       setter.call(el, String(text)); // 原生 setter:兼容 React/Vue 受控组件
+      if (String(el.value) !== String(text).replace(/\r\n/g, '\n')) {
+        setter.call(el, previousValue);
+        throw new Error('fill_not_applied: 浏览器未接受该字段值，已恢复原值，请检查输入格式');
+      }
       el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return { filled: true, value: String(el.value).slice(0, 100) };
+      return { filled: true, value: ['password', 'hidden'].includes(type) ? '[redacted]' : String(el.value).slice(0, 100) };
     }
     if (tag === 'select') return selectEl(el, [String(text)]);
     if (el.isContentEditable) {
@@ -248,33 +352,47 @@
     throw new Error(`${tag} 元素不可填写`);
   }
   ops.fill = ({ uid, text }) => fillEl(getEl(uid), text);
-  ops.fill_form = ({ fields = [] }) =>
-    fields.map((f) => {
-      try { return { uid: f.uid, ...fillEl(getEl(f.uid), f.value) }; }
+  ops.fill_form = ({ fields = [] }) => {
+    const targets = fields.map((f) => {
+      try { const el = getEl(f.uid); assertWritable(el); return { el }; }
+      catch (e) { return { error: String(e.message || e) }; }
+    });
+    if (targets.some((t) => t.error)) return fields.map((f, i) => ({ uid: f.uid, error: targets[i].error || 'validation_failed: 其他字段无效，本字段未修改', skipped: !targets[i].error }));
+    return fields.map((f, i) => {
+      try { return { uid: f.uid, ...fillEl(targets[i].el, f.value) }; }
       catch (e) { return { uid: f.uid, error: String(e.message || e) }; }
     });
+  };
 
   function selectEl(el, values) {
+    assertEnabled(el);
+    if (el.tagName.toLowerCase() !== 'select') throw new Error('element_not_select: 目标不是 select 下拉框');
     const wanted = (values || []).map(String);
-    let matched = 0;
-    for (const opt of el.options) {
-      const hit = wanted.includes(opt.value) || wanted.includes(opt.label.trim()) || wanted.includes(opt.text.trim());
-      if (el.multiple) { opt.selected = hit; if (hit) matched++; }
-      else if (hit) { el.value = opt.value; matched = 1; break; }
-    }
-    if (!matched) {
-      const opts = [...el.options].slice(0, 20).map((o) => o.label || o.value).join(' | ');
-      throw new Error(`没有匹配的选项: ${wanted.join(', ')}(可选: ${opts})`);
-    }
+    if (!el.multiple && wanted.length !== 1) throw new Error('invalid_option: 单选下拉框需要一个选项');
+    const choices = wanted.map((value) => {
+      const options = [...el.options];
+      const exact = options.filter((o) => o.value === value);
+      const matches = exact.length ? exact : options.filter((o) => o.label.trim() === value || o.text.trim() === value);
+      if (matches.length !== 1 || matches[0].matches(':disabled')) {
+        const opts = options.slice(0, 20).map((o) => o.label || o.value).join(' | ');
+        throw new Error(`invalid_option: 没有唯一可用的选项 ${value}(可选: ${opts})`);
+      }
+      return matches[0];
+    });
+    const selected = new Set(choices);
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    assertClickable(el);
+    for (const option of el.options) option.selected = selected.has(option);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    return { selected: el.multiple ? matched : el.selectedOptions[0]?.label };
+    return { selected: el.multiple ? choices.length : el.selectedOptions[0]?.label };
   }
   ops.select = ({ uid, values }) => selectEl(getEl(uid), values);
 
   const KEY_ALIAS = { enter: 'Enter', esc: 'Escape', escape: 'Escape', tab: 'Tab', space: ' ', backspace: 'Backspace', delete: 'Delete', up: 'ArrowUp', down: 'ArrowDown', left: 'ArrowLeft', right: 'ArrowRight', pageup: 'PageUp', pagedown: 'PageDown', home: 'Home', end: 'End' };
   ops.press_key = ({ key, uid }) => {
     const target = uid ? getEl(uid) : document.activeElement || document.body;
+    if (uid) target.focus?.();
     const parts = String(key).split('+');
     const main = parts.pop();
     const mods = new Set(parts.map((p) => p.toLowerCase()));
@@ -315,22 +433,30 @@
     return { content: out.slice(0, maxChars), truncated: out.length > maxChars, totalChars: out.length };
   };
 
-  ops.wait_for = ({ text, selector, gone = false, timeoutMs = 15000 }) =>
+  ops.wait_for = ({ text, selector, gone = false, visible = false, timeoutMs = 15000 }) =>
     new Promise((resolve, reject) => {
       const t0 = Date.now();
-      let iv, mo;
-      const cleanup = () => { clearInterval(iv); mo?.disconnect(); };
+      let iv, mo, timer;
+      const cleanup = () => { clearInterval(iv); clearTimeout(timer); mo?.disconnect(); };
       const check = () => {
-        let hit;
-        if (selector) hit = !!document.querySelector(selector);
-        else if (text) hit = (document.body?.innerText || '').includes(text);
-        else { cleanup(); return reject(new Error('需要 text 或 selector 参数')); }
-        if (gone ? !hit : hit) { cleanup(); resolve({ found: true, elapsedMs: Date.now() - t0 }); }
-        else if (Date.now() - t0 > timeoutMs) { cleanup(); reject(new Error(`等待超时(${timeoutMs}ms): ${selector || text}`)); }
+        try {
+          let hit;
+          if (selector) hit = visible
+            ? [...document.querySelectorAll(selector)].some((el) => isVisible(el) && !hidesSubtree(el))
+            : !!document.querySelector(selector);
+          else if (text) hit = (document.body?.innerText || '').includes(text);
+          else throw new Error('需要 text 或 selector 参数');
+          if (gone ? !hit : hit) { cleanup(); resolve({ found: true, elapsedMs: Date.now() - t0 }); }
+        } catch (e) { cleanup(); reject(e); }
       };
       iv = setInterval(check, 300);
       mo = new MutationObserver(check);
-      if (document.body) mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+      if (document.body) mo.observe(document.body, { childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'] });
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(`等待超时(${timeoutMs}ms): ${selector || text}`));
+      }, timeoutMs);
       check();
     });
 
@@ -339,15 +465,32 @@
   // requestSubmit 走浏览器原生提交:自动带上所有字段(含 hidden 的 nonce),并触发 HTML 校验和 submit 事件。
   ops.submit = ({ uid }) => {
     const el = getEl(uid);
+    assertEnabled(el);
     const tag = el.tagName.toLowerCase();
-    const form = tag === 'form' ? el : el.closest('form');
+    const form = tag === 'form' ? el : el.form || el.closest('form');
     if (!form) throw new Error('该元素不在任何 <form> 内 — 确认 uid 指向表单里的字段或提交按钮');
     const isSubmitter =
       (tag === 'button' && (el.type || 'submit') === 'submit') ||
       (tag === 'input' && ['submit', 'image'].includes((el.type || '').toLowerCase()));
-    form.requestSubmit(isSubmitter ? el : undefined);
+    let submitEvent;
+    const invalidFields = [];
+    const onSubmit = (event) => { submitEvent = event; };
+    const onInvalid = (event) => {
+      invalidFields.push(`${event.target.name || event.target.id || '字段'}: ${event.target.validationMessage}`);
+    };
+    form.addEventListener('submit', onSubmit, true);
+    form.addEventListener('invalid', onInvalid, true);
+    try { form.requestSubmit(isSubmitter ? el : undefined); }
+    finally {
+      form.removeEventListener('submit', onSubmit, true);
+      form.removeEventListener('invalid', onInvalid, true);
+    }
+    if (invalidFields.length) throw new Error(`表单校验失败: ${invalidFields.join('; ')}`);
+    if (!submitEvent) throw new Error('表单未触发提交事件,请检查提交按钮和页面逻辑');
     return {
-      submitted: true,
+      submissionRequested: true,
+      status: submitEvent.defaultPrevented ? 'handled_by_page' : 'requested',
+      note: '提交事件已触发;服务端是否保存成功需检查页面反馈。',
       action: form.action || location.href,
       method: (form.method || 'get').toUpperCase(),
       fields: form.elements.length,
@@ -378,6 +521,7 @@
   ops.upload = ({ uid, selector, files }) => {
     const el = uid ? getEl(uid) : document.querySelector(selector);
     if (!el) throw new Error(`找不到上传目标: ${selector || uid}`);
+    assertEnabled(el);
 
     const dt = new DataTransfer();
     for (const f of files) dt.items.add(toFile(f));
@@ -416,9 +560,14 @@
 
   // ---------- 整页截图辅助 ----------
   let hiddenFixed = [];
+  let previousScrollBehavior = null;
 
   ops.pageMetrics = () => {
     const d = document.documentElement;
+    previousScrollBehavior = {
+      value: d.style.getPropertyValue('scroll-behavior'),
+      priority: d.style.getPropertyPriority('scroll-behavior'),
+    };
     document.documentElement.style.scrollBehavior = 'auto'; // 平滑滚动会让分片截糊
     return {
       width: Math.max(d.scrollWidth, document.body?.scrollWidth || 0),
@@ -428,6 +577,14 @@
       dpr: window.devicePixelRatio || 1,
       scrollY: Math.round(window.scrollY),
     };
+  };
+
+  ops.restorePageMetrics = () => {
+    if (previousScrollBehavior) {
+      document.documentElement.style.setProperty('scroll-behavior', previousScrollBehavior.value, previousScrollBehavior.priority);
+      previousScrollBehavior = null;
+    }
+    return { restored: true };
   };
 
   // 固定/粘性元素(导航条、悬浮客服)会在每一片里重复出现。第一片拍完就藏起来。

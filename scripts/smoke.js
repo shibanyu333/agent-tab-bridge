@@ -41,7 +41,7 @@ const fail = (label, e) => { console.error(`❌ ${label}: ${e.message}`); proces
 
 async function driveA(a) {
   // agent A:example.com 全链路。tabId 先建好,后续步骤即使个别失败也不影响隔离验证
-  const tab = await a.cmd('open_tab', { url: 'https://example.com' });
+  const tab = await a.cmd('open_window', { url: 'https://example.com', focused: false });
   ok(`[A] open_tab`, `tab ${tab.tabId} "${tab.title}"`);
   const snap = await a.cmd('snapshot', { tabId: tab.tabId });
   if (!snap.text.includes('Example Domain')) throw new Error('快照里没有预期文本');
@@ -57,7 +57,7 @@ async function driveA(a) {
   ok(`[A] evaluate`, JSON.stringify(ev.value));
 
   // 点击链接 → 前进/后退历史
-  const link = snap.text.match(/\[(e\d+)\] a /)?.[1];
+  const link = snap.text.match(/\[(e[\w-]+)\] a /)?.[1];
   if (link) {
     await a.cmd('click', { tabId: tab.tabId, uid: link });
     const nav = await a.cmd('wait_for', { tabId: tab.tabId, text: 'IANA', timeoutMs: 15000 }).then(() => true).catch(() => false);
@@ -75,13 +75,13 @@ async function driveB(b) {
   const tab = await b.cmd('open_tab', { url: 'https://www.selenium.dev/selenium/web/web-form.html' });
   ok(`[B] open_tab`, `tab ${tab.tabId} "${tab.title}"`);
   const snap = await b.cmd('snapshot', { tabId: tab.tabId });
-  const input = snap.text.match(/\[(e\d+)\] input\(text\)/)?.[1];
+  const input = snap.text.match(/\[(e[\w-]+)\] input\(text\)/)?.[1];
   if (input) {
     const r = await b.cmd('fill', { tabId: tab.tabId, uid: input, text: '并行测试-B' });
     if (r.value !== '并行测试-B') throw new Error('fill 回读值不符: ' + JSON.stringify(r));
     ok(`[B] fill 文本框`, `${input} = "${r.value}"`);
   } else { throw new Error('没找到文本输入框'); }
-  const sel = snap.text.match(/\[(e\d+)\] select/)?.[1];
+  const sel = snap.text.match(/\[(e[\w-]+)\] select/)?.[1];
   if (sel) {
     const r = await b.cmd('select', { tabId: tab.tabId, uid: sel, values: ['Two'] });
     ok(`[B] select 下拉`, JSON.stringify(r));
@@ -98,7 +98,7 @@ async function driveC(c) {
 
   // 1) 快照必须能看见 file input(该页面的 file input 是可见的,但断言它出现在树里)
   const snap = await c.cmd('snapshot', { tabId });
-  const fileUid = snap.text.match(/\[(e\d+)\] input\(file\)/)?.[1];
+  const fileUid = snap.text.match(/\[(e[\w-]+)\] input\(file\)/)?.[1];
   if (!fileUid) throw new Error('快照里没有 input(file) —— 上传功能无从下手');
   ok('[C] 快照含 file input', fileUid);
 
@@ -141,7 +141,7 @@ async function driveC(c) {
 
   // 6) 原生提交:带上全部字段(含 hidden),提交后 URL 应变成 submitted-form.html
   const snap2 = await c.cmd('snapshot', { tabId });
-  const submitUid = snap2.text.match(/\[(e\d+)\] button "Submit"/)?.[1] || snap2.text.match(/\[(e\d+)\] button/)?.[1];
+  const submitUid = snap2.text.match(/\[(e[\w-]+)\] button "Submit"/)?.[1] || snap2.text.match(/\[(e[\w-]+)\] button/)?.[1];
   if (!submitUid) throw new Error('没找到提交按钮');
   const sub = await c.cmd('submit', { tabId, uid: submitUid });
   if (!String(sub.url).includes('submitted-form')) throw new Error('提交后没跳转: ' + JSON.stringify(sub));
@@ -153,7 +153,7 @@ async function driveC(c) {
 
 // 整页截图单独串行跑(不和别的会话抢标签激活),验证滚动分片拼接不报错、拼出的图高于视口
 async function driveFullPage(c) {
-  const tab = await c.cmd('open_tab', { url: 'https://en.wikipedia.org/wiki/Web_browser' });
+  const tab = await c.cmd('open_window', { url: 'https://en.wikipedia.org/wiki/Web_browser', focused: false });
   const tabId = tab.tabId;
   const view = await c.cmd('evaluate', { tabId, fn: '() => window.innerHeight' });
   const full = await c.cmd('screenshot', { tabId, fullPage: true });

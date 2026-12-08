@@ -18,10 +18,20 @@
   button:hover { background: rgba(234,67,53,.25); }
   .empty { opacity: .55; padding: 14px 0; text-align: center; }
   .hint { opacity: .5; font-size: 11px; margin-top: 10px; }
+  .profile { display: flex; gap: 8px; margin: 10px 0; }
+  .profile input { flex: 1; min-width: 0; font: inherit; padding: 5px; }
+  #browserId { font-size: 11px; opacity: .6; overflow-wrap: anywhere; }
+  #profileMessage { font-size: 12px; min-height: 18px; }
 </style>
 </head>
 <body>
   <h1><span id="connDot" class="dot bad"></span>Agent Tab Bridge <span id="connText" style="font-weight:400;opacity:.6;font-size:12px">未连接</span></h1>
+  <form id="profileForm" class="profile">
+    <input id="browserName" aria-label="这套 Chrome 的名称" placeholder="例如：工作、个人" maxlength="40" required>
+    <button type="submit">保存名称</button>
+  </form>
+  <div id="browserId"></div>
+  <div id="profileMessage" role="status"></div>
   <div id="list"><div class="empty">没有活跃的 agent 会话</div></div>
   <div class="hint">每个 agent 一个彩色标签组 · 互不干扰 · 后台运行</div>
   <script src="popup.js"></script>

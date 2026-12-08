@@ -1,3 +1,4 @@
+import { runBatch } from './batch.js';
 // Agent Tab Bridge — service worker
 // 连本地桥,按会话把命令路由到各自的标签组;所有 tab 后台创建,不抢用户焦点
 //
@@ -15,6 +16,17 @@ let ws = null;
 let connected = false;
 let reconnectDelay = 1000;
 let pingTimer = null;
+let connecting = false;
+let browserIdentity = null;
+const commandQueues = new Map();
+
+function enqueue(key, fn) {
+  const run = (commandQueues.get(key) || Promise.resolve()).then(fn);
+  const tail = run.catch(() => {});
+  commandQueues.set(key, tail);
+  tail.then(() => { if (commandQueues.get(key) === tail) commandQueues.delete(key); });
+  return run;
+}
 
 /** sid -> {id, name, color, groupId, tabIds:Set<number>, active} */
 const sessions = new Map();
@@ -30,7 +42,7 @@ async function restore() {
   const { atbState } = await chrome.storage.session.get('atbState');
   if (!atbState) return;
   for (const raw of atbState) {
-    const s = { ...raw, tabIds: new Set(), adopted: new Set() };
+    const s = { ...raw, closing: false, tabIds: new Set(), adopted: new Set() };
     const wasAdopted = new Set(raw.adopted || []);
     for (const tid of raw.tabIds || []) {
       try {
@@ -45,23 +57,55 @@ async function restore() {
 }
 
 // ---------- 桥连接 ----------
-function connect() {
-  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
-  try { ws = new WebSocket(BRIDGE_URL); } catch { return scheduleReconnect(); }
-  ws.onopen = () => {
+async function connect() {
+  if (connecting || (ws && (ws.readyState === 0 || ws.readyState === 1))) return;
+  connecting = true;
+  try {
+    if (!browserIdentity) {
+      const stored = await chrome.storage.local.get('atbBrowserIdentity');
+      browserIdentity = stored.atbBrowserIdentity;
+      if (!browserIdentity || !/^[a-zA-Z0-9_-]{8,100}$/.test(browserIdentity.id)) {
+        const id = crypto.randomUUID();
+        browserIdentity = { id, name: `Chrome ${id.slice(-8)}` };
+        await chrome.storage.local.set({ atbBrowserIdentity: browserIdentity });
+      }
+    }
+    ws = new WebSocket(`${BRIDGE_URL}?browserId=${encodeURIComponent(browserIdentity.id)}`);
+  } catch { scheduleReconnect(); return; }
+  finally { connecting = false; }
+  const socket = ws;
+  let sessionSync = Promise.resolve();
+  socket.onopen = () => {
+    if (ws !== socket) return;
     connected = true;
     reconnectDelay = 1000;
-    ws.send(JSON.stringify({ type: 'register', role: 'extension', version: chrome.runtime.getManifest().version }));
+    registerBrowser(socket);
     clearInterval(pingTimer);
     // WS 活动让 SW 保活(Chrome ≥116)
-    pingTimer = setInterval(() => { try { ws.send('{"type":"ping"}'); } catch {} }, 20000);
+    pingTimer = setInterval(() => { try { socket.send('{"type":"ping"}'); } catch {} }, 20000);
   };
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (ws !== socket) return;
     let m; try { m = JSON.parse(ev.data); } catch { return; }
-    handleBridgeMessage(m);
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+    if (m.type === 'sessions_sync') {
+      sessionSync = handleBridgeMessage(m, socket);
+    } else {
+      sessionSync.then(() => handleBridgeMessage(m, socket)).catch(() => {});
+    }
   };
-  ws.onclose = () => { connected = false; clearInterval(pingTimer); scheduleReconnect(); };
-  ws.onerror = () => {};
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null;
+    connected = false;
+    clearInterval(pingTimer);
+    scheduleReconnect();
+  };
+  socket.onerror = () => {};
+}
+function registerBrowser(socket = ws) {
+  socket?.send(JSON.stringify({ type: 'register', role: 'extension', version: chrome.runtime.getManifest().version, name: browserIdentity?.name,
+    capabilities: ['snapshot_layout_containers', 'nested_controls', 'native_window', 'screenshot_restore', 'screenshot_no_switch', 'atomic_batch', 'command_deadline'] }));
 }
 function scheduleReconnect() {
   setTimeout(connect, reconnectDelay);
@@ -79,12 +123,11 @@ function ensureSession(sid, info = {}) {
     if (!s.adopted) s.adopted = new Set();
     if (info.name) s.name = info.name;
     if (info.color) s.color = info.color;
-    s.active = true;
     return s;
   }
-  // MCP 重启延续:同名的已结束会话 → 继承它的分组和标签
+  // Resume only the same MCP process after reconnect. Display names are not identity.
   for (const [oldId, old] of sessions) {
-    if (!old.active && info.name && old.name === info.name) {
+    if (!old.active && !old.closing && info.resumeKey && old.resumeKey === info.resumeKey) {
       sessions.delete(oldId);
       old.id = sid;
       old.active = true;
@@ -99,6 +142,7 @@ function ensureSession(sid, info = {}) {
   s = {
     id: sid,
     name: info.name || sid.slice(0, 8),
+    resumeKey: info.resumeKey || null,
     color: info.color || COLORS[sessions.size % COLORS.length],
     groupId: null,
     tabIds: new Set(),
@@ -110,30 +154,57 @@ function ensureSession(sid, info = {}) {
   return s;
 }
 
-async function handleBridgeMessage(m) {
+async function handleBridgeMessage(m, connection = ws) {
   if (m.type === 'command') {
     const t0 = Date.now();
     let reply;
     try {
       const session = ensureSession(m.sessionId, m.session);
-      const handler = handlers[m.action];
+      const handler = Object.hasOwn(handlers, m.action) ? handlers[m.action] : null;
       if (!handler) throw new Error(`unknown action: ${m.action}`);
-      const data = await handler(session, m.params || {});
+      let params = m.params || {};
+      if (m.action === 'attach_tab') {
+        const tab = await resolveTab(params);
+        params = { ...params, tabId: tab.id };
+      }
+      const key = m.action === 'session_end' ? `session:${session.id}` : params.tabId ?? `session:${session.id}`;
+      const data = await enqueue(key, async () => {
+        if (!session.active) throw new Error('会话已结束,请重新连接');
+        if (m.deadline && Date.now() >= m.deadline) throw new Error('command_expired: 排队命令已过期，操作未执行；请读取当前页面');
+        if (m.action === 'session_end') {
+          await Promise.all([...session.tabIds].map((id) => commandQueues.get(id)).filter(Boolean));
+          if (m.deadline && Date.now() >= m.deadline) throw new Error('command_expired: 清理等待已过期，未关闭标签；请检查当前页面');
+        }
+        return handler(session, m.action === 'batch' ? { ...params, deadline: m.deadline } : params);
+      });
       reply = { type: 'result', id: m.id, ok: true, data, ms: Date.now() - t0 };
     } catch (e) {
       reply = { type: 'result', id: m.id, ok: false, error: String(e?.message || e) };
     }
-    try { ws.send(JSON.stringify(reply)); } catch {}
+    try { if (ws === connection) connection?.send(JSON.stringify(reply)); } catch {}
   } else if (m.type === 'session_closed') {
     const s = sessions.get(m.sessionId);
-    if (s) { s.active = false; persist(); }
+    if (s) await retireSession(s);
   } else if (m.type === 'sessions_sync') {
-    for (const info of m.sessions || []) ensureSession(info.id, info);
+    const liveIds = new Set((m.sessions || []).map((info) => info.id));
+    await Promise.all([...sessions.values()].filter((s) => !liveIds.has(s.id)).map(retireSession));
+    for (const info of m.sessions || []) ensureSession(info.id, info).active = true;
+    persist();
   }
+}
+
+async function retireSession(s) {
+  s.active = false;
+  s.closing = true;
+  persist();
+  try {
+    await Promise.all([...s.adopted].map((id) => enqueue(id, () => releaseTab(s, id))));
+  } finally { s.closing = false; persist(); }
 }
 
 // ---------- tab 归属 / 分组 ----------
 function owned(s, tabId) {
+  if (!s.active) throw new Error('会话已结束,请重新连接');
   if (tabOwner.get(tabId) !== s.id) {
     throw new Error(
       `tab ${tabId} 不属于会话 "${s.name}" — 要操作它先接管:attach_tab {tabId:${tabId}}(不会新开页面);` +
@@ -163,6 +234,7 @@ async function addToGroup(s, tabId) {
 // group:false 用于接管用户已经打开的标签 —— chrome.tabs.group 会把 tab 挪到组旁边、
 // 打乱用户的标签栏顺序,所以接管默认原地不动,只在内部记归属。
 async function ownTab(s, tabId, { group = true, adopted = false } = {}) {
+  if (!s.active) throw new Error('会话已结束,无法接管标签');
   tabOwner.set(tabId, s.id);
   s.tabIds.add(tabId);
   if (adopted) s.adopted.add(tabId);
@@ -174,6 +246,11 @@ async function ownTab(s, tabId, { group = true, adopted = false } = {}) {
 // 放手:把标签还给用户。只有当初是我们把它拉进本会话分组的才 ungroup,
 // 否则会把用户自己建的标签组给拆了。
 async function releaseTab(s, tabId, ungroup = true) {
+  if (tabOwner.get(tabId) !== s.id) {
+    s.tabIds.delete(tabId);
+    s.adopted.delete(tabId);
+    return;
+  }
   tabOwner.delete(tabId);
   s.tabIds.delete(tabId);
   s.adopted.delete(tabId);
@@ -242,9 +319,11 @@ async function resolveTab({ tabId, current, match }) {
 function waitTabComplete(tabId, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let done = false;
+    let timer;
     const finish = async () => {
       if (done) return;
       done = true;
+      clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpd);
       try {
         const t = await chrome.tabs.get(tabId);
@@ -254,7 +333,7 @@ function waitTabComplete(tabId, timeoutMs = 20000) {
     const onUpd = (id, info) => { if (id === tabId && info.status === 'complete') finish(); };
     chrome.tabs.onUpdated.addListener(onUpd);
     chrome.tabs.get(tabId).then((t) => { if (t.status === 'complete') finish(); }).catch(finish);
-    setTimeout(finish, timeoutMs);
+    timer = setTimeout(finish, timeoutMs);
   });
 }
 
@@ -263,7 +342,9 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   const sid = tab.openerTabId != null ? tabOwner.get(tab.openerTabId) : null;
   if (!sid) return;
   const s = sessions.get(sid);
-  if (s) await ownTab(s, tab.id);
+  if (s?.active) {
+    await ownTab(s, tab.id, { adopted: s.adopted.has(tab.openerTabId) }).catch(() => {});
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -291,13 +372,16 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 // ---------- content script 调用 ----------
 async function callContent(tabId, msg) {
   const send = () => chrome.tabs.sendMessage(tabId, { __atb: true, ...msg });
+  let response;
   try {
-    return unwrap(await send());
-  } catch {
+    response = await send();
+  } catch (e) {
+    if (!/Receiving end does not exist|Could not establish connection/i.test(String(e?.message || e))) throw e;
     await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
     await new Promise((r) => setTimeout(r, 50));
-    return unwrap(await send());
+    response = await send();
   }
+  return unwrap(response);
 }
 function unwrap(res) {
   if (!res) throw new Error('页面无响应(chrome:// 等受限页面无法控制)');
@@ -307,12 +391,12 @@ function unwrap(res) {
 
 // ---------- 截图(tabs.captureVisibleTab,无调试器) ----------
 // captureVisibleTab 只吃 png/jpeg,且只能截「窗口里当前激活标签的可视区域」。
-// 所以后台标签仍需瞬时激活一下(不动窗口焦点),整页则靠滚动分片再拼。
+// 默认只截已经选中的标签；整页靠滚动分片再拼。
 function capOpts(format, quality) {
   return format === 'jpeg' ? { format: 'jpeg', quality: quality || 85 } : { format: 'png' };
 }
 
-// captureVisibleTab 只能截「当前激活标签」,所以截图必须独占地"激活→截→恢复"。
+// 默认截图和允许临时切换的截图共享锁，避免相互干扰。
 // 多会话并行时若不串行化,彼此的激活/恢复会互相踩(甚至把 chrome:// 页面截进来报错)。
 // 全局链式锁:同一时刻只跑一个截图操作,其余排队。
 let screenshotChain = Promise.resolve();
@@ -322,11 +406,18 @@ function withScreenshotLock(fn) {
   return run;
 }
 
-async function capture(windowId, format, quality) {
+async function capture(windowId, format, quality, tabId) {
   // Chrome 对 captureVisibleTab 有每秒调用配额,撞上就退避重试
   for (let i = 0; i < 8; i++) {
     try {
-      return await chrome.tabs.captureVisibleTab(windowId, capOpts(format, quality));
+      const checkActive = async () => {
+        const [active] = await chrome.tabs.query({ active: true, windowId });
+        if (active?.id !== tabId) throw new Error('截图期间活动标签已改变,请重试');
+      };
+      await checkActive();
+      const result = await chrome.tabs.captureVisibleTab(windowId, capOpts(format, quality));
+      await checkActive();
+      return result;
     } catch (e) {
       const msg = String(e?.message || e);
       if (/quota|MAX_CAPTURE/i.test(msg)) { await sleep(550); continue; }
@@ -361,17 +452,17 @@ async function captureFullPage(tabId, windowId, format, quality) {
   let hidFixed = false;
   try {
     for (let i = 0; i < MAX_FULLPAGE_SLICES; i++) {
-      const target = i * m.viewH;
-      if (i > 0 && target >= m.height - m.viewH + 1) break;
+      const target = Math.min(i * m.viewH, Math.max(0, m.height - m.viewH));
       const { scrollY } = await callContent(tabId, { op: 'scroll', to: target });
       await sleep(200); // 等重绘 + 懒加载图片
-      shots.push({ y: scrollY, url: await capture(windowId, format, quality) });
+      shots.push({ y: scrollY, url: await capture(windowId, format, quality, tabId) });
       if (scrollY + m.viewH >= m.height - 1) break;
       if (!hidFixed) { await callContent(tabId, { op: 'hideFixed' }); hidFixed = true; }
     }
   } finally {
     if (hidFixed) await callContent(tabId, { op: 'restoreFixed' }).catch(() => {});
     await callContent(tabId, { op: 'scroll', to: m.scrollY }).catch(() => {});
+    await callContent(tabId, { op: 'restorePageMetrics' }).catch(() => {});
   }
 
   const covered = Math.min(m.height, shots[shots.length - 1].y + m.viewH);
@@ -394,13 +485,32 @@ async function captureFullPage(tabId, windowId, format, quality) {
 
 // ---------- 命令处理器(均已限定会话) ----------
 const handlers = {
+  async batch(s, params) {
+    owned(s, params.tabId);
+    return runBatch(params, (action, args) => handlers[action](s, args));
+  },
   async open_tab(s, { url, waitMs = 20000 }) {
     if (!url) throw new Error('url required');
     const windowId = await pickWindow(s);
     const tab = await chrome.tabs.create({ url, active: false, windowId });
-    await ownTab(s, tab.id);
+    try { await ownTab(s, tab.id); }
+    catch (e) { await chrome.tabs.remove(tab.id).catch(() => {}); throw e; }
     const done = await waitTabComplete(tab.id, waitMs);
     return { tabId: tab.id, url: done.url, title: done.title, status: done.status };
+  },
+
+  async open_window(s, { url, focused = false, type = 'popup', waitMs = 20000 }) {
+    const target = new URL(url);
+    if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) throw new Error('open_window 仅支持不含账号密码的 http/https 网址');
+    if (!['popup', 'normal'].includes(type)) throw new Error('窗口类型仅支持 popup/normal');
+    if (!s.active) throw new Error('会话已结束');
+    const win = await chrome.windows.create({ url: target.href, type, focused });
+    const tab = win.tabs?.[0];
+    if (!tab) throw new Error('新窗口没有返回标签页');
+    try { await ownTab(s, tab.id, { group: type === 'normal' }); }
+    catch (e) { await chrome.tabs.remove(tab.id).catch(() => {}); throw e; }
+    const done = await waitTabComplete(tab.id, waitMs);
+    return { tabId: tab.id, windowId: win.id, url: done.url, title: done.title, status: done.status, openedBy: 'extension', focused };
   },
 
   async list_tabs(s) {
@@ -518,9 +628,12 @@ const handlers = {
     return { activated: tabId };
   },
 
-  async snapshot(s, { tabId, maxChars, selector }) {
+  async snapshot(s, { tabId, maxChars, selector, interactiveOnly }) {
     owned(s, tabId);
-    return callContent(tabId, { op: 'snapshot', maxChars, selector });
+    const result = await callContent(tabId, { op: 'snapshot', maxChars, selector, interactiveOnly });
+    // A source update does not replace a content script already in a live page.
+    if (result.text && result.contentVersion !== chrome.runtime.getManifest().version) throw new Error('page_script_upgrade_required: 当前页仍使用旧快照脚本，请先保留未保存内容，再刷新页面或重新打开；不要把旧脚本的空快照当成页面没有内容');
+    return result;
   },
 
   async click(s, { tabId, uid, dblClick = false }) {
@@ -575,33 +688,72 @@ const handlers = {
     return callContent(tabId, { op: 'extract', selector, format, maxChars });
   },
 
-  async wait_for(s, { tabId, text, selector, gone, timeoutMs }) {
-    owned(s, tabId);
-    return callContent(tabId, { op: 'wait_for', text, selector, gone, timeoutMs });
+  async wait_for(s, { tabId, text, selector, gone, visible, timeoutMs = 15000 }) {
+    const started = Date.now();
+    const deadline = started + timeoutMs;
+    for (;;) {
+      owned(s, tabId);
+      try {
+        const result = await callContent(tabId, { op: 'wait_for', text, selector, gone, visible, timeoutMs: Math.max(0, deadline - Date.now()) });
+        return { ...result, elapsedMs: Date.now() - started };
+      } catch (e) {
+        // 原生表单提交可能先回包再跳转,旧文档的等待随之断开。
+        // 只恢复这个只读等待,不重放 click/submit 等可能已经完成的操作。
+        if (!/message (?:channel|port) closed|frame.*(?:removed|not found)|No frame with id/i.test(String(e?.message || e))) throw e;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error(`等待超时(${timeoutMs}ms): ${selector || text}`);
+        await sleep(Math.min(50, remaining));
+        if (Date.now() >= deadline) throw new Error(`等待超时(${timeoutMs}ms): ${selector || text}`);
+      }
+    }
   },
 
-  async screenshot(s, { tabId, fullPage = false, format = 'png', quality }) {
+  async screenshot(s, { tabId, fullPage = false, format = 'png', quality, restoreWindow = false, allowTabSwitch = false }) {
     owned(s, tabId);
-    // captureVisibleTab 只截「窗口当前激活标签」,后台标签得瞬时激活一下。
-    // 仅切换窗口内的活动标签,不动窗口焦点 —— 用户在别的窗口干活时完全无感。
-    // 整个"激活→截→恢复"必须持锁,否则并行会话会互相抢激活。
     return withScreenshotLock(async () => {
       const tab = await chrome.tabs.get(tabId);
-      let prevActiveId = null;
-      if (!tab.active) {
-        const [act] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
-        prevActiveId = act?.id ?? null;
-        await chrome.tabs.update(tabId, { active: true });
-        await sleep(150); // 等一帧渲染出来
+      if (!tab.active && allowTabSwitch !== true) {
+        throw new Error('tab_inactive: 目标标签在后台，已保留当前标签。请用 browser_snapshot 或 browser_extract 继续。');
       }
+      const win = await chrome.windows.get(tab.windowId);
+      const wasMinimized = win.state === 'minimized';
+      if (wasMinimized && restoreWindow !== true) {
+        throw new Error('window_minimized: 窗口已最小化，Chrome 没有可读画面；请用 browser_snapshot 或 browser_extract 继续。用户明确允许临时显示窗口时可传 restoreWindow:true');
+      }
+      let prevActiveId = null;
+      let restoredFocused = false;
       try {
-        if (fullPage) return await captureFullPage(tabId, tab.windowId, format, quality);
-        const url = await capture(tab.windowId, format, quality);
-        return { base64: url.split(',')[1], mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png' };
+        if (wasMinimized) {
+          await chrome.windows.update(tab.windowId, { state: 'normal', focused: false });
+          await sleep(200);
+          restoredFocused = (await chrome.windows.get(tab.windowId)).focused;
+        }
+        if (!tab.active) {
+          const [act] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+          prevActiveId = act?.id ?? null;
+          await chrome.tabs.update(tabId, { active: true });
+          await sleep(150);
+        }
+        if (fullPage) {
+          const result = await captureFullPage(tabId, tab.windowId, format, quality);
+          return { ...result, restoredWindow: wasMinimized };
+        }
+        const url = await capture(tab.windowId, format, quality, tabId);
+        return { base64: url.split(',')[1], mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png', restoredWindow: wasMinimized };
       } finally {
         // 只在原来的标签仍存在时才恢复;别恢复到 chrome:// 之类无所谓,反正没截它
         if (prevActiveId != null && prevActiveId !== tabId) {
-          try { await chrome.tabs.update(prevActiveId, { active: true }); } catch {}
+          try {
+            const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+            if (active?.id === tabId) await chrome.tabs.update(prevActiveId, { active: true });
+          } catch {}
+        }
+        if (wasMinimized) {
+          try {
+            const current = await chrome.windows.get(tab.windowId);
+            // Don't re-minimize a window the user has started using.
+            if (current.state === 'normal' && (!current.focused || restoredFocused)) await chrome.windows.update(tab.windowId, { state: 'minimized' });
+          } catch {}
         }
       }
     });
@@ -683,23 +835,30 @@ async function handlePopup(msg) {
   if (msg.op === 'status') {
     return {
       connected,
+      browserId: browserIdentity?.id,
+      browserName: browserIdentity?.name,
       sessions: [...sessions.values()].map((s) => ({
         id: s.id, name: s.name, color: s.color, active: s.active,
         tabs: s.tabIds.size, adopted: s.adopted?.size || 0,
       })),
     };
   }
+  if (msg.op === 'rename_browser') {
+    const name = typeof msg.name === 'string' ? msg.name.trim() : '';
+    if (!name || name.length > 40) throw new Error('名称须为 1–40 个字符');
+    if (!browserIdentity) throw new Error('浏览器尚未初始化，请稍后重试');
+    browserIdentity = { ...browserIdentity, name };
+    await chrome.storage.local.set({ atbBrowserIdentity: browserIdentity });
+    if (connected) registerBrowser();
+    return { ok: true, browserId: browserIdentity.id, browserName: name };
+  }
   if (msg.op === 'end_session') {
     const s = sessions.get(msg.id);
     if (s) {
-      const adopted = s.adopted || new Set();
-      const ids = [...s.tabIds].filter((id) => !adopted.has(id));
+      await retireSession(s);
+      await Promise.all([...s.tabIds].map((id) => commandQueues.get(id)).filter(Boolean));
+      const ids = [...s.tabIds];
       if (ids.length) { try { await chrome.tabs.remove(ids); } catch {} }
-      for (const id of adopted) {
-        tabOwner.delete(id);
-        try { await chrome.tabs.update(id, { autoDiscardable: true }); } catch {}
-      }
-      sessions.delete(msg.id);
       persist();
     }
     return { ok: true };

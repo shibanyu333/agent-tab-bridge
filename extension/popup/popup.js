@@ -9,8 +9,11 @@ async function refresh() {
   const txt = document.getElementById('connText');
   const list = document.getElementById('list');
   if (!st) { txt.textContent = '后台未响应'; return; }
+  const profileName = document.getElementById('browserName');
+  if (document.activeElement !== profileName && profileName.dataset.dirty !== 'true') profileName.value = st.browserName || '';
+  document.getElementById('browserId').textContent = st.browserId ? `浏览器标识：${st.browserId}` : '正在初始化浏览器标识';
   dot.className = 'dot ' + (st.connected ? 'ok' : 'bad');
-  txt.textContent = st.connected ? '已连接本地桥' : '桥未运行(等 agent 启动或手动 node bridge/server.js)';
+  txt.textContent = st.connected ? '已连接本地桥' : '正在自动连接本地桥';
   if (!st.sessions.length) {
     list.innerHTML = '<div class="empty">没有活跃的 agent 会话</div>';
     return;
@@ -39,5 +42,19 @@ async function refresh() {
     list.append(row);
   }
 }
+document.getElementById('browserName').addEventListener('input', (e) => { e.target.dataset.dirty = 'true'; });
+document.getElementById('profileForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = document.getElementById('browserName');
+  const status = document.getElementById('profileMessage');
+  try {
+    const result = await chrome.runtime.sendMessage({ __atbPopup: true, op: 'rename_browser', name: input.value });
+    if (!result?.ok) throw new Error(result?.error || '保存失败');
+    input.dataset.dirty = 'false';
+    input.value = result.browserName;
+    status.textContent = '名称已保存';
+    await refresh();
+  } catch (error) { status.textContent = error.message; }
+});
 refresh();
 setInterval(refresh, 1500);

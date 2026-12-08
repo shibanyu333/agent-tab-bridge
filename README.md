@@ -31,7 +31,7 @@ cd ~/project/agent-tab-bridge && npm install
 3. Click **Load unpacked**
 4. Select the folder: `~/project/agent-tab-bridge/extension`
 
-Click the extension icon; **● Connected to local bridge** means success (the bridge is auto-started on first use).
+Start your MCP client (or `npm run bridge`). The extension connects automatically without a pairing key; **● 已连接本地桥** means success.
 
 ### 3. Connect your agent
 
@@ -48,10 +48,51 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 `AGENT_NAME` sets the tab-group name (defaults to the client's name).
 
-## Tools (23, all scoped to the calling session)
+## Upgrade to v0.4.1
+
+Stop the old bridge after its current tasks finish, start the updated bridge, reload the extension in `chrome://extensions`. It connects automatically without pairing. Already-injected pages need a reload before using the updated content script. New snapshots use opaque UIDs that must be copied exactly; older UIDs are rejected. Form submission returns `submissionRequested` and a status (`requested` or `handled_by_page`), rather than claiming the server saved the form.
+
+## Agent operation loop (v0.6.0)
+
+The optimized path keeps the existing 28 tools and reduces the calls needed to use them:
+
+1. When profiles may be ambiguous, `browser_list_browsers` → choose a `browserId`.
+2. `browser_attach_tab {tabId, browserId, snapshot:true}` adopts an existing page and returns its first usable snapshot in one MCP call. `browser_open_tab` supports the same flag. If observation fails, the successful tab identity is retained as `tabId` with `snapshotError`; retry the read instead of opening a duplicate tab.
+3. Use a short `browser_batch` with known UIDs and put a snapshot/extract last. It now sends **one bridge command** and holds the tab queue for the whole sequence; other tabs remain concurrent. All steps validate before execution. A batch cannot use old UIDs after a snapshot, switch tab/profile mid-sequence, or run later steps beyond its 120-second budget. Errors report partial progress; effects are not rolled back.
+4. Use `browser_wait_for {selector, visible:true}` when a control must be visibly ready. Without `visible`, existence checking keeps its previous behavior; with `gone:true`, it waits until no matching control is visible.
+5. Errors provide `code`, `nextAction`, `recovery`, `retrySafe` and `outcome`. An interrupted write has an unknown outcome: inspect before retrying. Successful click/submit dispatch also needs page feedback to establish the business result.
+
+Snapshots read visible dialogs before long navigation. Disabled/readonly/covered controls report clear failures. Form filling validates all references before touching a field; invalid select choices leave selection unchanged. Password and hidden field values are redacted from snapshot/fill output; hidden fields remain in the actual form and are included by native submission. Same-name agents cannot inherit each other’s pages: reconnect inheritance uses a per-MCP-process identity. Expired queued commands do not start late.
+
+Install/update dependencies with `npm install`. Restart the bridge, reload each profile’s extension, and reconnect MCP to activate this version. Existing sessions are not forcibly interrupted by editing source code.
+
+## Complex admin pages (v0.5.1)
+
+- Snapshots traverse `display:contents` and visible descendants of zero-sized layout wrappers. Truly hidden/collapsed clipped panels remain excluded. Scoped snapshots include the root control itself; focusable containers no longer hide nested controls.
+- Clickable detection includes anchors without `href` when they have a click handler, programmatic `onclick` handlers and non-inherited pointer-cursor targets. This is a heuristic, not access to every framework listener.
+- `browser_open_window {url, browserId?, focused?, type?}` opens a known HTTP(S) URL through the extension window API. It does not provide a page with a trusted gesture or a `window.opener` handshake; a complex Tag Assistant flow may still need the user to start it.
+- A screenshot of a minimized window reports `window_minimized`. With `restoreWindow:true`, the extension temporarily restores it and returns it to minimized state after capture. The window may briefly appear. Existing focus/active-tab protection remains in place.
+- `npm run doctor` and `browser_bridge_status` distinguish source code, running bridge, each profile’s extension and each connected MCP client. MCP tools are cached by the client; reconnect MCP to load the new process and tool schemas; start a fresh chat if the current one still caches old definitions. New MCP clients reject an incompatible old daemon instead of silently attaching to it. A stale content script reports `page_script_upgrade_required` rather than presenting an empty snapshot as reliable evidence.
+
+## Multiple Chrome profiles (v0.5.0)
+
+Load the **same `extension/` directory** separately in each Chrome profile. Each installation generates a persistent ID in `chrome.storage.local` (never synced) and connects independently to the same local bridge. Open the extension popup and give each profile a recognizable name, such as “Work” and “Personal”.
+
+- `browser_list_browsers` lists connected profiles and their `browserId`.
+- `browser_select_browser {browserId}` selects this MCP session’s default profile.
+- Every browser tool accepts an optional `browserId` for per-call routing, including parallel calls and batches.
+- With one profile online, existing workflows work unchanged. With multiple profiles and no selection, commands stop and ask for a choice. A selected profile going offline never redirects work to another one.
+- IDs, login sessions, tabs and tab ownership are separate per Chrome profile. Use the returned `browserId` together with tab IDs; tab IDs alone are not globally unique.
+- `ATB_BROWSER_ID` may pin an MCP process to a profile. Per-call IDs and explicit selection take precedence. Reconnecting the bridge retains the MCP process’s chosen default; a fresh MCP process must choose again when multiple profiles are online.
+
+After upgrading, restart the bridge, reload the extension in **each** Chrome profile, and reconnect the MCP client to load the new tools. Finish any pending browser operation before restarting the bridge.
+
+## Tools (28, all scoped to the calling session)
 
 | | | |
 |---|---|---|
+| `browser_list_browsers` | `browser_select_browser` | `browser_bridge_status` |
+| `browser_open_window` | | |
 | `browser_open_tab` | `browser_list_tabs` | `browser_close_tab` |
 | `browser_attach_tab` | `browser_detach_tab` | |
 | `browser_navigate` | `browser_snapshot` | `browser_screenshot` |
@@ -60,8 +101,13 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 | `browser_submit_form` | `browser_upload_file` | `browser_scroll` |
 | `browser_evaluate` | `browser_wait_for` | `browser_console` |
 | `browser_extract` | `browser_activate_tab` | `browser_session_end` |
+| `browser_batch` | | |
 
-Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) → `submit_form` → `wait_for` → `screenshot`.
+Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) → `submit_form` → `wait_for` → `snapshot`.
+
+For fast Agent workflows, use `browser_snapshot {tabId, selector:"form", interactiveOnly:true}` to get controls without page prose, then `browser_batch` to run known steps in one MCP tool call. For example, `fill_form → submit → wait_for → extract` takes one Agent call instead of four. Each step uses its normal parameters plus `action` (without the `browser_` prefix); `tabId` is shared. Up to 20 steps run in order. The default response includes step statuses and only the final result; `returnAll:true` includes every result. A failed step or field stops the batch, with the failed step and completed count reported. Completed actions are not rolled back: inspect before retrying. Batches hold one extension tab queue across every step; they do not roll back already-completed effects.
+
+These additions require reconnecting the MCP client; `interactiveOnly` also requires reloading the extension and refreshing previously injected pages.
 
 **Highlights added in v0.3.0 — take over an existing tab**
 - `browser_attach_tab {current:true | tabId | match}` — hand an agent a page **the user already has open** (logged-in admin panel, half-filled form, a tab deep in some flow). It opens nothing, navigates nowhere, doesn't reorder the tab bar and doesn't steal focus; every other tool then works on that `tabId`.
@@ -80,14 +126,19 @@ Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) �
 # Requires bridge + extension online (Chrome for Testing can load the extension via CLI for automated tests)
 node scripts/smoke.js          # 3 agents in parallel + isolation + full flow (upload/submit/console/full-page)
 node scripts/smoke.js --keep   # keep the tabs so you can eyeball the colored groups
+npm run doctor                # read-only source/runtime/profile/MCP version diagnostics
+npm run test:agent            # Agent feedback, privacy, input and dialog regressions
+npm run test:complex          # complex-layout snapshot/click regressions
+npm test                      # isolated bridge/MCP/extension API regression tests
+npm run test:browser          # real DOM regression tests
+npm run test:extension        # real unpacked extension + automatic connection/upload/form/screenshot checks
+# Browser checks require npx playwright install chromium; CHROME_EXECUTABLE can select Chrome for Testing.
 ```
 
 ## Screenshots & interruption
 
-- **snapshot / click / fill / extract / evaluate / console never interrupt you** — they run through injected scripts / extension APIs, no banner, no focus change.
-- **screenshot** needs a visible tab. `tabs.captureVisibleTab` only captures a window's active tab, so the extension **momentarily activates the target tab → captures → switches right back** (window focus is never changed). A global lock serializes screenshots so parallel sessions don't fight over activation.
-  - Target tab in a **background window** → you see nothing.
-  - Target tab in the **window you're looking at** → a ~150 ms tab flicker.
+- Snapshot, click, fill and extract operate on the target document. A site can open a tab or popup in response to a click. Use `browser_open_tab` for an ordinary link with a known destination that opens a new tab.
+- Screenshots capture the selected tab in its own window, including an unfocused window. An inactive target returns `tab_inactive`. Continue with a snapshot or extract. Set `allowTabSwitch:true` only when the user explicitly permits a temporary switch. Restoring a minimized window requires separate permission via `restoreWindow:true`.
   - `fullPage:true` scrolls and stitches slices (up to 12 viewport heights), hiding fixed/sticky elements after the first slice.
 
 ## Known limits
@@ -133,7 +184,7 @@ cd ~/project/agent-tab-bridge && npm install
 3. 点 **加载已解压的扩展程序**
 4. 选择目录：`~/project/agent-tab-bridge/extension`
 
-加载后点扩展图标，看到 **● 已连接本地桥** 即成功（首次会自动拉起 bridge）。
+启动 MCP 客户端（或运行 `npm run bridge`）后，扩展会自动连接，无需输入密钥。看到 **● 已连接本地桥** 即成功。
 
 ### 3. 接入你的 agent 工具
 
@@ -150,15 +201,77 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 ```
 `AGENT_NAME` 决定标签组的名字（不填则用客户端名）。
 
-## agent 能用的工具（23 个，均限本会话）
+## 升级到 v0.4.1
 
+等旧桥的当前任务结束后，停止旧桥并启动新版；在 `chrome://extensions` 重载扩展即可自动连接，无需配对。之前已经注入脚本的页面需刷新后才能使用新版内容脚本。快照 UID 必须原样复制，新快照和页面导航后旧 UID 都会失效。提交表单只返回 `submissionRequested` 和状态，不再把触发提交事件当作服务端保存成功。
+
+## Agent 日常操作优化（v0.6.0）
+
+保留现有 28 个工具，常用流程减少重复调用：
+
+1. 可能有多套配置时先 `browser_list_browsers`，明确目标 `browserId`。
+2. `browser_attach_tab {tabId, browserId, snapshot:true}` 一次调用完成接管并返回可用 UID；`browser_open_tab` 也支持 `snapshot:true`。读取失败仍返回已成功打开/接管的 tabId 与 snapshotError，下一步只重试读取，不重开页面。
+3. `browser_batch` 使用已知 UID，把快照/提取放在末尾。整批只发送一条桥接命令，持有同一标签队列，其他调用不能插入，其他标签仍可并行。参数和 UID 生命周期在执行前校验，不能中途更换浏览器/标签，时间预算为 120 秒。部分失败不回滚、不自动重放。
+4. 等待控件真正显示时用 `browser_wait_for {selector,visible:true}`；默认仍检查是否存在，配合 gone:true 可等到控件不可见。
+5. 错误带 code、nextAction、recovery、retrySafe、outcome。断线/超时的写操作先检查页面结果，避免重复提交。点击触发、表单提交事件和业务完成状态分别判断。
+
+快照优先读取可见对话框，禁用/只读/被遮挡的控件不会虚报成功；整组填写先检查引用，无效选项不改动原选择。快照和填写返回值对密码与隐藏字段脱敏，原表单的隐藏字段仍由浏览器正常携带提交。同名 Agent 不再自动继承彼此的标签，只有同一 MCP 进程重连可续接；排队过期的命令不再迟到执行。
+
+安装更新依赖后，重启桥、在各配置重载扩展，并重连 MCP 才会生效。编辑源码不会强行打断现有会话。
+
+## 复杂后台改进（v0.5.1）
+
+- 修复 Google Ads 一类页面的 `display: contents` 容器被误判隐藏、默认快照空白的问题；保留真正隐藏/折叠区域的过滤。指定范围时会读取范围本身，嵌套按钮不会再被外层可聚焦容器吞掉。
+- 补充无 href 但可点击的链接、程序绑定 onclick 和独立手形光标目标识别；这些是补充线索，不能保证识别所有自绘组件或框架事件。
+- `browser_open_window` 用扩展原生接口打开**已确定网址**，默认不抢焦点。不改变全局弹窗设置，也不模拟真实用户手势；依赖 window.opener/用户手势的 Tag Assistant 等流程仍可能需要人工启动。
+- 最小化截图先提示明确原因；显式传 `restoreWindow:true` 可临时恢复窗口、截图后还原。窗口可能短暂显示。
+- `npm run doctor` / `browser_bridge_status` 分别核对源码、运行服务、各配置扩展和 MCP 客户端。升级后先重连 MCP 加载新进程，当前聊天仍缓存旧定义时再新开聊天；仅重载扩展无效。旧页面脚本会提示需更新，不把旧脚本产生的空快照当作页面无内容。
+
+## 多套 Chrome 用户配置同时使用（v0.5.0）
+
+在两套 Chrome 用户配置中分别打开 `chrome://extensions/`，加载**同一个 `extension/` 目录**。每套配置会生成独立、持久的浏览器标识，同时连接同一个本地桥，不会互相踢下线。点扩展图标，可分别命名为「工作」「个人」。名称用于辨认，真正的路由使用唯一 `browserId`，重名也不会串用。
+
+1. `browser_list_browsers`：查看在线配置与 `browserId`。
+2. `browser_select_browser {browserId}`：选择当前会话默认操作哪套配置。
+3. 每个工具也可传 `browserId`，同时处理不同配置；批量操作全程固定在同一套配置。
+
+只有一套在线时沿用原来的调用方式；多套在线且未选择时会要求明确目标。一套断线后，指令报错停止，不会切去另一套。每套的登录状态、标签页和归属独立；标签编号要结合 `browserId` 使用。
+
+升级时，先完成当前浏览器任务，再重启本地桥，在**每套** Chrome 中重载扩展，并重新连接 MCP 客户端加载新增工具。这里只修改了扩展和桥，不会自动安装进另一套真实 Chrome 配置。
+
+## agent 能用的工具（28 个，均限本会话）
+
+`browser_list_browsers` `browser_select_browser` `browser_bridge_status` `browser_open_window`
 `browser_open_tab` `browser_list_tabs` `browser_close_tab` `browser_attach_tab` `browser_detach_tab` `browser_navigate`
 `browser_snapshot` `browser_screenshot` `browser_click` `browser_fill` `browser_fill_form`
 `browser_select` `browser_hover` `browser_press_key` `browser_submit_form` `browser_upload_file`
 `browser_scroll` `browser_evaluate` `browser_wait_for` `browser_console` `browser_extract`
 `browser_activate_tab` `browser_session_end`
+`browser_batch`
 
-典型流程：`open_tab` → `snapshot`（拿 uid）→ `click`/`fill`（用 uid）→ `submit_form` → `wait_for` → `screenshot`。
+典型流程：`open_tab` → `snapshot`（拿 uid）→ `click`/`fill`（用 uid）→ `submit_form` → `wait_for` → `snapshot`。
+
+## Agent 快速调用
+
+找控件时，用 `browser_snapshot {tabId, selector:"form", interactiveOnly:true}` 省略正文，只读取交互控件。读取成功提示等正文信息仍用普通快照、`wait_for` 或 `extract`。
+
+拿到 UID 后，把已确定的连续动作交给 `browser_batch`：
+
+```json
+{
+  "tabId": 123,
+  "steps": [
+    {"action":"fill_form","fields":[{"uid":"<快照里的输入框UID>","value":"示例内容"}]},
+    {"action":"submit","uid":"<快照里的提交按钮UID>"},
+    {"action":"wait_for","text":"已保存"},
+    {"action":"extract","selector":"#wpbody-content"}
+  ]
+}
+```
+
+上面四个动作只需一次 Agent 工具调用。每批最多 20 步，按顺序执行；默认返回各步状态和最后一步结果，调试时可加 `returnAll:true`。某一步报错或批量填表中任一字段失败，就停止后续动作，并返回失败位置和已完成步数。已经执行的操作不会回滚，重试前应检查页面。整批持有同一扩展标签队列，其他调用不能插入；已完成效果不回滚。UID 须来自最新快照；批次中生成新快照后，不能继续使用旧 UID。
+
+使用新工具需重连 MCP 客户端；精简快照还需重载扩展，并刷新此前已注入脚本的页面。
 
 **v0.3.0 新增亮点 —— 接管已有标签页**
 - `browser_attach_tab {current:true | tabId | match}` —— 把**用户已经开着的页面**直接交给 agent（登录态的后台、填了一半的表单、走到流程中间的页面）。全程不新建标签、不导航、不打乱标签栏顺序、不抢焦点；接管后其余工具照常用这个 `tabId`。
@@ -177,14 +290,19 @@ claude mcp add tab-bridge -- node ~/project/agent-tab-bridge/mcp/index.js
 # 前提：bridge + 扩展在线（Chrome for Testing 可命令行加载扩展做自动化测试）
 node scripts/smoke.js          # 三个 agent 并行 + 隔离验证 + 全链路(上传/提交/console/整页)
 node scripts/smoke.js --keep   # 保留标签，肉眼看彩色分组
+npm run doctor                # 只读检查源码/服务/各配置扩展/MCP 版本
+npm run test:agent            # Agent 操作反馈、字段校验、脱敏、弹窗优先回归
+npm run test:complex          # 复杂布局与点击识别回归测试
+npm test                      # 独立端口的桥/MCP/扩展 API 回归测试
+npm run test:browser          # 真实浏览器 DOM 回归测试
+npm run test:extension        # 临时配置的真实扩展、自动连接、上传、表单和截图测试
+# 浏览器测试先运行 npx playwright install chromium，也可用 CHROME_EXECUTABLE 指向 Chrome for Testing。
 ```
 
 ## 关于"截图"与打扰
 
-- **snapshot / click / fill / extract / evaluate / console 永不打扰** —— 走注入脚本 / 扩展 API，无横条、不改焦点。
-- **screenshot** 需要标签可见。`tabs.captureVisibleTab` 只能截窗口里的活动标签，所以插件的做法是**瞬时激活目标标签 → 截图 → 立刻切回**（全程不改窗口焦点）。全局锁串行化截图，避免并行会话抢激活。
-  - 目标标签在**后台窗口** → 你完全看不到。
-  - 目标标签在你**正看着的窗口** → 会看到约 150ms 的标签闪动。
+- 快照、点击、填写和提取在目标页面执行。网站可能在点击后打开标签页或弹窗。只需访问已知网址的新标签链接时，使用 `browser_open_tab` 在后台打开。
+- 截图默认只截目标窗口已选中的标签，后台窗口也适用。遇到 `tab_inactive` 或 `window_minimized` 时，用快照或提取继续。只有用户明确允许临时切标签时才传 `allowTabSwitch:true`。临时显示最小化窗口须单独设置 `restoreWindow:true`。
   - `fullPage:true` 滚动分片再拼接（最多 12 屏），第一片之后隐藏固定/粘性元素。
 
 ## 已知边界
