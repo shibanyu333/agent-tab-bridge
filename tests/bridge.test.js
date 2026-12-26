@@ -118,7 +118,7 @@ test('MCP batch runs ordered steps, returns compact results and stops before uns
   const ext = await f.connect(`ws://127.0.0.1:${f.port}/extension`, { origin });
   const commands = [];
   let wireCalls = 0;
-  ext.socket.send(JSON.stringify({ type: 'register', version: VERSION, capabilities: ['atomic_batch'] }));
+  ext.socket.send(JSON.stringify({ type: 'register', version: VERSION, capabilities: ['atomic_batch', 'background_links'] }));
   let failure;
   ext.socket.on('message', async (raw) => {
     const command = JSON.parse(raw);
@@ -187,7 +187,7 @@ test('MCP batch runs ordered steps, returns compact results and stops before uns
 
 function mockBrowser(extension, label) {
   const received = [];
-  extension.socket.send(JSON.stringify({ type: 'register', version: VERSION, name: label, capabilities: ['atomic_batch'] }));
+  extension.socket.send(JSON.stringify({ type: 'register', version: VERSION, name: label, capabilities: ['atomic_batch', 'background_links'] }));
   extension.socket.on('message', async (raw) => {
     const m = JSON.parse(raw);
     if (m.type !== 'command') return;
@@ -299,7 +299,7 @@ test('changing the session default cannot split an already-running implicit batc
   const b = await f.connect(`ws://127.0.0.1:${f.port}/extension?browserId=profile-personal`, { origin });
   const receivedB = mockBrowser(b, '个人');
   const receivedA = [];
-  a.socket.send(JSON.stringify({ type:'register', version:VERSION, capabilities:['atomic_batch'] }));
+  a.socket.send(JSON.stringify({ type:'register', version:VERSION, capabilities:['atomic_batch', 'background_links'] }));
   let releaseFirst;
   const first = new Promise((resolve) => {
     a.socket.on('message', async (raw) => {
@@ -344,6 +344,14 @@ test('version diagnostics identify stale MCP clients and reject unsupported brow
   const shot = await call('browser_screenshot', { tabId: 1 });
   assert.equal(shot.error, true);
   assert.match(shot.text, /screenshot_no_switch/);
+  for (const [name, args] of [
+    ['browser_click', { tabId: 1, uid: 'known', motion: 'smooth' }],
+    ['browser_batch', { tabId: 1, steps: [{ action: 'click', uid: 'known', motion: 'smooth' }] }],
+  ]) {
+    const smooth = await call(name, args);
+    assert.equal(smooth.error, true);
+    assert.match(smooth.text, /browser_upgrade_required:.*smooth_pointer/);
+  }
   assert.equal(received.length, 0);
   const unauthorized = await fetch(`http://127.0.0.1:${f.port}/v1/status`);
   assert.equal(unauthorized.status, 401);
@@ -351,6 +359,7 @@ test('version diagnostics identify stale MCP clients and reject unsupported brow
 
 test('open/attach plus snapshot returns usable references in one MCP call without duplicating tabs after read failure',async(t)=>{
   const f=await setup(t);const ext=await f.connect(`ws://127.0.0.1:${f.port}/extension`,{origin});
+  ext.socket.send(JSON.stringify({ type: 'register', version: VERSION, capabilities: ['background_links'] }));
   const actions=[];let failRead=false;
   ext.socket.on('message',(raw)=>{
     const m=JSON.parse(raw);if(m.type!=='command')return;actions.push(m.action);

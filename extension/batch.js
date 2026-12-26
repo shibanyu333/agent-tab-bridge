@@ -1,10 +1,15 @@
 // Shared by the MCP client, local bridge and extension. No browser/Node globals.
-const ACTIONS = new Set(['fill', 'fill_form', 'click', 'select', 'press_key', 'submit', 'wait_for', 'snapshot', 'extract', 'scroll']);
-const needsUid = new Set(['fill', 'click', 'select', 'submit']);
+const ACTIONS = new Set(['fill', 'fill_form', 'click', 'hover', 'select', 'press_key', 'submit', 'wait_for', 'snapshot', 'extract', 'scroll']);
+const needsUid = new Set(['fill', 'click', 'hover', 'select', 'submit']);
 const text = (value) => typeof value === 'string' && value.length > 0;
 const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
 export const BATCH_BUDGET_MS = 120000;
+
+export function usesSmoothPointer(action, params) {
+  if (action === 'click' || action === 'hover') return params.motion === 'smooth';
+  return action === 'batch' && params.steps.some((step) => step.motion === 'smooth');
+}
 
 export function validateBatch({ tabId, steps } = {}) {
   if (!integer(tabId, 1, Number.MAX_SAFE_INTEGER)) throw new Error('invalid_params: batch 需要有效 tabId');
@@ -19,6 +24,7 @@ export function validateBatch({ tabId, steps } = {}) {
     if (step.action === 'snapshot') snapshotSeen = true;
     if (step.action === 'fill' && typeof step.text !== 'string') invalid();
     if (step.action === 'click' && step.dblClick !== undefined && typeof step.dblClick !== 'boolean') invalid();
+    if (step.motion !== undefined && (!['click', 'hover'].includes(step.action) || step.motion !== 'smooth')) invalid();
     if (step.action === 'fill_form' && (!Array.isArray(step.fields) || !step.fields.length || step.fields.some((f) => !object(f) || !text(f.uid) || typeof f.value !== 'string'))) invalid();
     if (step.action === 'select' && (!Array.isArray(step.values) || step.values.some((v) => typeof v !== 'string'))) invalid();
     if (step.action === 'press_key' && !text(step.key)) invalid();
@@ -49,9 +55,17 @@ export async function runBatch(params, runStep, now = Date.now) {
       if (action === 'wait_for') args.timeoutMs = Math.min(args.timeoutMs ?? 15000, remaining);
       if (action === 'submit') args.waitMs = Math.min(20000, remaining);
       result = await runStep(action, { ...args, tabId });
+      if (action === 'click' && result?.status === 'first_click_only') {
+        throw new Error('first_click_only: ' + result.note);
+      }
       const errors = action === 'fill_form' && Array.isArray(result) ? result.filter((field) => field.error) : [];
       if (errors.length) throw new Error('部分字段填写失败: ' + errors.map((field) => `${field.uid}: ${field.error}`).join('; '));
       completed.push({ step: index + 1, action, ok: true, ...(returnAll ? { data: result } : {}) });
+      if (action === 'click' && result?.status === 'opened_in_background' && index + 1 < steps.length) {
+        return { ok: false, completed: completed.length, steps: completed, result,
+          error: 'batch_new_tab: 已在后台打开链接，剩余步骤已暂停，请读取新标签并使用新 UID',
+          nextAction: 'snapshot', nextTabId: result.tabId };
+      }
     } catch (error) {
       return { ok: false, completed: completed.length, steps: completed, failedStep: index + 1, action,
         error: String(error?.message || error), nextAction: 'inspect_before_retry',

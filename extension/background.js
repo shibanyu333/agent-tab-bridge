@@ -105,7 +105,7 @@ async function connect() {
 }
 function registerBrowser(socket = ws) {
   socket?.send(JSON.stringify({ type: 'register', role: 'extension', version: chrome.runtime.getManifest().version, name: browserIdentity?.name,
-    capabilities: ['snapshot_layout_containers', 'nested_controls', 'native_window', 'screenshot_restore', 'screenshot_no_switch', 'atomic_batch', 'command_deadline'] }));
+    capabilities: ['snapshot_layout_containers', 'nested_controls', 'native_window', 'screenshot_restore', 'screenshot_no_switch', 'atomic_batch', 'command_deadline', 'smooth_pointer', 'background_links'] }));
 }
 function scheduleReconnect() {
   setTimeout(connect, reconnectDelay);
@@ -372,16 +372,39 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 });
 
 // ---------- content script 调用 ----------
-async function callContent(tabId, msg) {
-  const send = () => chrome.tabs.sendMessage(tabId, { __atb: true, ...msg });
+async function installContent(tabId) {
+  const target = { tabId };
+  await chrome.scripting.executeScript({ target, files: ['popup-guard.js'], world: 'MAIN' });
+  await chrome.scripting.executeScript({ target, files: ['content.js'] });
+}
+
+const inputOps = new Set(['click', 'smooth_click', 'hover', 'smooth_hover', 'submit', 'fill',
+  'fill_form', 'select', 'press_key', 'scroll', 'upload']);
+
+async function inForeground(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  return tab.active && (await chrome.windows.get(tab.windowId)).focused;
+}
+
+async function requireBackground(tabId) {
+  if (await inForeground(tabId)) throw new Error('tab_in_use: 当前页面正在前台使用，请等待标签回到后台');
+}
+
+async function callContent(tabId, msg, backgroundOnly = inputOps.has(msg.op)) {
+  const send = async () => {
+    if (backgroundOnly) await requireBackground(tabId);
+    return chrome.tabs.sendMessage(tabId, { __atb: true, ...msg, backgroundOnly });
+  };
   let response;
   try {
     response = await send();
   } catch (e) {
     if (!/Receiving end does not exist|Could not establish connection/i.test(String(e?.message || e))) throw e;
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
-    await new Promise((r) => setTimeout(r, 50));
+    await installContent(tabId);
     response = await send();
+  }
+  if (msg.op.startsWith('smooth_') && response?.error === `unknown op: ${msg.op}`) {
+    throw new Error('page_script_upgrade_required: 当前页使用旧版页面脚本，请先保留未保存内容，再刷新页面并重新读取快照');
   }
   return unwrap(response);
 }
@@ -455,7 +478,7 @@ async function captureFullPage(tabId, windowId, format, quality) {
   try {
     for (let i = 0; i < MAX_FULLPAGE_SLICES; i++) {
       const target = Math.min(i * m.viewH, Math.max(0, m.height - m.viewH));
-      const { scrollY } = await callContent(tabId, { op: 'scroll', to: target });
+      const { scrollY } = await callContent(tabId, { op: 'scroll', to: target }, false);
       await sleep(200); // 等重绘 + 懒加载图片
       shots.push({ y: scrollY, url: await capture(windowId, format, quality, tabId) });
       if (scrollY + m.viewH >= m.height - 1) break;
@@ -463,7 +486,7 @@ async function captureFullPage(tabId, windowId, format, quality) {
     }
   } finally {
     if (hidFixed) await callContent(tabId, { op: 'restoreFixed' }).catch(() => {});
-    await callContent(tabId, { op: 'scroll', to: m.scrollY }).catch(() => {});
+    await callContent(tabId, { op: 'scroll', to: m.scrollY }, false).catch(() => {});
     await callContent(tabId, { op: 'restorePageMetrics' }).catch(() => {});
   }
 
@@ -486,6 +509,14 @@ async function captureFullPage(tabId, windowId, format, quality) {
 }
 
 // ---------- 命令处理器(均已限定会话) ----------
+function webURL(url) {
+  const target = new URL(url);
+  if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) {
+    throw new Error('handoff_required: 后台导航仅支持不含账号密码的 http/https 网址');
+  }
+  return target.href;
+}
+
 const handlers = {
   async batch(s, params) {
     owned(s, params.tabId);
@@ -494,7 +525,8 @@ const handlers = {
   async open_tab(s, { url, waitMs = 20000 }) {
     if (!url) throw new Error('url required');
     const windowId = await pickWindow(s);
-    const tab = await chrome.tabs.create({ url, active: false, windowId });
+    if (windowId == null) throw new Error('handoff_required: 当前没有可用于后台操作的 Chrome 窗口');
+    const tab = await chrome.tabs.create({ url: webURL(url), active: false, windowId });
     try { await ownTab(s, tab.id); }
     catch (e) { await chrome.tabs.remove(tab.id).catch(() => {}); throw e; }
     const done = await waitTabComplete(tab.id, waitMs);
@@ -502,11 +534,10 @@ const handlers = {
   },
 
   async open_window(s, { url, focused = false, type = 'popup', waitMs = 20000 }) {
-    const target = new URL(url);
-    if (!['https:', 'http:'].includes(target.protocol) || target.username || target.password) throw new Error('open_window 仅支持不含账号密码的 http/https 网址');
+    const target = webURL(url);
     if (!['popup', 'normal'].includes(type)) throw new Error('窗口类型仅支持 popup/normal');
     if (!s.active) throw new Error('会话已结束');
-    const win = await chrome.windows.create({ url: target.href, type, focused });
+    const win = await chrome.windows.create({ url: target, type, focused });
     const tab = win.tabs?.[0];
     if (!tab) throw new Error('新窗口没有返回标签页');
     try { await ownTab(s, tab.id, { group: type === 'normal' }); }
@@ -566,7 +597,7 @@ const handlers = {
       : await waitTabComplete(tab.id, waitMs);
 
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+      await installContent(tab.id);
     } catch (e) {
       await releaseTab(s, tab.id);
       throw new Error(`接管失败,脚本注入不进这个页面:${String(e?.message || e)}`);
@@ -608,16 +639,18 @@ const handlers = {
         `tab ${tabId} 是接管来的用户标签页,不替用户关。放手用 detach_tab;真要关传 force:true`
       );
     }
+    if (force !== true) await requireBackground(tabId);
     await chrome.tabs.remove(tabId);
     return { closed: tabId };
   },
 
   async navigate(s, { tabId, url, waitMs = 20000 }) {
     owned(s, tabId);
+    await requireBackground(tabId);
     if (url === 'back') await chrome.tabs.goBack(tabId);
     else if (url === 'forward') await chrome.tabs.goForward(tabId);
     else if (url === 'reload') await chrome.tabs.reload(tabId);
-    else if (url) await chrome.tabs.update(tabId, { url });
+    else if (url) await chrome.tabs.update(tabId, { url: webURL(url) });
     else throw new Error('url required(网址 | back | forward | reload)');
     const done = await waitTabComplete(tabId, waitMs);
     return { tabId, url: done.url, title: done.title, status: done.status };
@@ -638,9 +671,14 @@ const handlers = {
     return result;
   },
 
-  async click(s, { tabId, uid, dblClick = false }) {
+  async click(s, { tabId, uid, dblClick = false, motion }) {
     owned(s, tabId);
-    return callContent(tabId, { op: 'click', uid, dblClick });
+    const result = await callContent(tabId, { op: motion === 'smooth' ? 'smooth_click' : 'click', uid, dblClick });
+    if (result.status !== 'background_link') return result;
+    owned(s, tabId);
+    const opened = await handlers.open_tab(s, { url: result.url, waitMs: 10000 });
+    return { status: 'opened_in_background', sourceTabId: tabId, tabId: opened.tabId, url: opened.url,
+      nextAction: 'snapshot', note: '请用返回的 tabId 读取新页面。' };
   },
 
   async fill(s, { tabId, uid, text }) {
@@ -670,9 +708,9 @@ const handlers = {
     return callContent(tabId, { op: 'select', uid, values });
   },
 
-  async hover(s, { tabId, uid }) {
+  async hover(s, { tabId, uid, motion }) {
     owned(s, tabId);
-    return callContent(tabId, { op: 'hover', uid });
+    return callContent(tabId, { op: motion === 'smooth' ? 'smooth_hover' : 'hover', uid });
   },
 
   async press_key(s, { tabId, key, uid }) {
@@ -821,7 +859,7 @@ const handlers = {
       if (tabOwner.get(id) !== s.id) return;
       try {
         if (deadline && Date.now() >= deadline) throw new Error('command_expired');
-        if (!closeTabs || s.adopted.has(id)) {
+        if (!closeTabs || s.adopted.has(id) || await inForeground(id)) {
           await releaseTab(s, id, s.adopted.has(id));
           releasedTabs++;
         } else {

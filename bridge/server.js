@@ -10,7 +10,7 @@ import { WebSocketServer } from 'ws';
 import { stateDir, readOrCreateKey } from './credentials.js';
 import { fileURLToPath } from 'node:url';
 import { extensionIdForPath } from './extension-identity.js';
-import { validateBatch, BATCH_BUDGET_MS } from '../extension/batch.js';
+import { validateBatch, usesSmoothPointer, BATCH_BUDGET_MS } from '../extension/batch.js';
 import { VERSION, PROTOCOL_VERSION } from './version.js';
 
 const PORT = Number(process.env.ATB_PORT || 8737);
@@ -82,8 +82,18 @@ function execute(session, action, params = {}) {
   return new Promise((resolve, reject) => {
     const browser = resolveBrowser(session, params.browserId);
     if (action === 'batch') validateBatch(params);
-    const required = action === 'batch' ? 'atomic_batch' : action === 'open_window' ? 'native_window' : action === 'screenshot' ? 'screenshot_no_switch' : null;
-    if (required && !browser.capabilities.includes(required)) throw new Error(`browser_upgrade_required: ${browser.name} 缺少 ${required}，请重载该配置的扩展`);
+    const directMotion = (action === 'click' || action === 'hover') && params.motion !== undefined;
+    if (directMotion && params.motion !== 'smooth') throw new Error('invalid_params: motion 仅支持 smooth');
+    const required = [];
+    if (action === 'batch') required.push('atomic_batch');
+    if (action === 'open_window') required.push('native_window');
+    if (action === 'screenshot') required.push('screenshot_no_switch');
+    if (usesSmoothPointer(action, params)) required.push('smooth_pointer');
+    const operations = action === 'batch' ? params.steps.map((step) => step.action) : [action];
+    if (operations.some((op) => ['click', 'hover', 'submit'].includes(op))) required.push('background_links');
+    for (const feature of required) {
+      if (!browser.capabilities.includes(feature)) throw new Error(`browser_upgrade_required: ${browser.name} 缺少 ${feature}，请重载该配置的扩展`);
+    }
     const id = 'b' + (++seq);
     const extra = Number(params.timeoutMs || params.waitMs || 0);
     const slow = ['screenshot', 'snapshot', 'open_tab', 'attach_tab', 'navigate', 'upload', 'submit'];
@@ -172,7 +182,7 @@ function onExtension(ws, id) {
 function onAgent(ws, name, clientVersion, resumeKey) {
   ws.on('error', () => ws.terminate());
   const s = newSession(name, ws, clientVersion, resumeKey);
-  ws.send(JSON.stringify({ type: 'registered', sessionId: s.id, name: s.name, color: s.color }));
+  ws.send(JSON.stringify({ type: 'registered', sessionId: s.id, name: s.name, color: s.color, capabilities: ['smooth_pointer'] }));
   ws.on('message', async (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;

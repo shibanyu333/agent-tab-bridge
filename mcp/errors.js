@@ -2,6 +2,13 @@ const READ_ONLY = new Set(['browser_list_browsers', 'browser_bridge_status', 'br
 const rules = [
   [/cleanup_incomplete/, 'cleanup_incomplete', 'list_tabs', '用 browser_list_tabs 核对剩余标签，再重试清理。'],
   [/command_expired/, 'command_expired', 'snapshot', '排队命令未执行；先读取当前页面再安排下一步。'],
+  [/^tab_in_use:/, 'tab_in_use', 'wait', '用户正在使用该页面，等待页面回到后台，保留当前焦点。'],
+  [/^handoff_required:/, 'handoff_required', 'handoff', '保留页面并告知用户需要人工处理。'],
+  [/^(popup|verification)_interrupted:/, 'handoff_required', 'handoff', '页面已响应操作，请保留页面并交给用户检查。'],
+  [/^batch_new_tab:/, 'batch_new_tab', 'snapshot', '已打开新页面，请读取 nextTabId 的快照。'],
+  [/^first_click_only:/, 'first_click_only', 'inspect_result', '首次点击已执行，请读取页面后再决定下一步。'],
+  [/pointer_motion_interrupted/, 'operation_interrupted', 'inspect_result', '页面可能已响应移动事件，请先检查当前页面。'],
+  [/^部分字段填写失败/, 'input_not_applied', 'inspect_result', '请检查已经填写的字段。'],
   [/stale_reference|元素.*已失效|stale.*uid/i, 'stale_reference', 'snapshot', '重新获取快照，并使用新快照中的 UID。'],
   [/element_disabled/, 'element_disabled', 'wait', '等待控件启用后再读取页面；不要重复点击。'],
   [/element_readonly|element_not_editable|element_not_select/, 'invalid_target', 'snapshot', '读取页面，改用可填写或类型正确的控件。'],
@@ -21,7 +28,8 @@ export function errorInfo(error, toolName) {
   const message = String(error?.message || error);
   const rule = rules.find(([pattern]) => pattern.test(message));
   const [, code = 'operation_failed', nextAction = 'inspect_result', recovery = '检查当前页面与操作结果，再决定是否继续。'] = rule || [];
-  const rejected = !!rule && !['operation_interrupted', 'input_not_applied', 'cleanup_incomplete'].includes(code);
+  const rejected = !!rule && !['operation_interrupted', 'input_not_applied', 'cleanup_incomplete', 'first_click_only', 'batch_new_tab'].includes(code)
+    && !/^(popup|verification)_interrupted:/.test(message);
   return { code, message, nextAction, recovery,
     retrySafe: READ_ONLY.has(toolName), outcome: rejected && toolName !== 'browser_evaluate' ? 'not_started' : 'unknown' };
 }

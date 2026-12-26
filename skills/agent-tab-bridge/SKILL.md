@@ -18,14 +18,17 @@ Use the registered MCP tools to work in the user's local Chrome profile. The ext
 - Use `browser_snapshot` to locate controls. On a large page, set `selector` to the relevant form or panel and `interactiveOnly:true` when only controls are needed. For text or table contents, use `browser_extract` with a selector.
 - Copy element UIDs from the latest snapshot for that tab. Refresh them after navigation or a change to the target controls. Taking another snapshot invalidates earlier UIDs.
 - Use `browser_fill_form` for several fields and `browser_submit_form` when the site uses native form submission. Verify the site's response with `browser_wait_for` and an extract or snapshot. A dispatched click alone does not establish success.
+- In v0.6.3+, use `motion:"smooth"` on `browser_click` or `browser_hover` for a short synthetic pointer path. Batch steps `click` and `hover` accept the same option. Omit it for direct interactions.
 - For 1–20 known steps on one tab, use `browser_batch`. For example, fill the form, submit, wait for the result and extract it. Put any new snapshot after steps that use existing UIDs. On a partial failure, inspect the result and failed step before retrying a write.
 - Independent tabs can run concurrently. Keep dependent operations on the same tab in order. For separate profiles specify `browserId` on each call.
 
 ## Keep the user's selection
 
-Use DOM reads for background work. On `tab_inactive` or `window_minimized`, continue with snapshot or extract. When a fresh task requires repeated pixel captures, `browser_open_window {url, focused:false}` gives the page its own selected tab in an unfocused window. Full-page capture scrolls the target page. Use visible tab switching or temporary window restoration only when the user explicitly permits that change.
+Use DOM reads for background work. On `tab_inactive` or `window_minimized`, continue with snapshot or extract. Full-page capture scrolls the target page. Open windows, switch tabs or restore a minimized window only when the user explicitly requests it.
 
-A site can open its own popup during a click. If ordinary navigation to a known link is all that is needed, use `browser_open_tab`. For workflows that require the site's popup handshake, preserve its normal interaction.
+- On `tab_in_use` the user is working in the tab. Defer input until the user leaves it. Keep other tabs running independently.
+- Ordinary HTTP(S) links targeting `_blank` return `opened_in_background`. Pass `snapshot:true` to `browser_click` to get the resulting tab and fresh UIDs in one call. On `snapshotError`, retry only the read. If a batch pauses at a new tab, use `nextTabId`. Keep the source tab for pending work.
+- On `handoff_required` or a verification page, preserve the page and report what needs manual input. After handoff read the current state before resuming. On partial failure check `completed`, `failedStepOutcome` and the page before continuing. Never replay the entire batch automatically.
 
 ## Clean up as you go
 

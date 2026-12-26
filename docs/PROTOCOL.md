@@ -54,12 +54,12 @@ curl -s -X POST localhost:8737/v1/session/$SID/command -H "Authorization: Bearer
 | `navigate` | `{tabId, url}`(url=网址\|back\|forward\|reload) | `{tabId,url,title,status}` |
 | `snapshot` | `{tabId, maxChars?, selector?, interactiveOnly?}` | `{text,elements,truncated}` — text 里每个可交互元素带 不透明的 `[e文档标识_快照版本_编号]` uid;`interactiveOnly:true` 省略正文,保留交互控件 |
 | `screenshot` | `{tabId, fullPage?, format?, quality?, allowTabSwitch?, restoreWindow?}` | `{base64, mimeType}` |
-| `click` | `{tabId, uid, dblClick?, realEvents?}` | `{clicked}` |
-| `fill` | `{tabId, uid, text, realEvents?}` | `{filled,value}` |
+| `click` | `{tabId, uid, dblClick?, motion?}` | 通常返回 `{clicked,status}`，新标签链接返回 `{status:"opened_in_background",sourceTabId,tabId,url}` |
+| `fill` | `{tabId, uid, text}` | `{filled,value}` |
 | `fill_form` | `{tabId, fields:[{uid,value}]}` | 每字段结果数组 |
 | `select` | `{tabId, uid, values:[...]}` | `{selected}` |
-| `hover` | `{tabId, uid}` | `{hovered}` |
-| `press_key` | `{tabId, key, uid?, realEvents?}` | `{pressed}` |
+| `hover` | `{tabId, uid, motion?}` | `{hovered}` |
+| `press_key` | `{tabId, key, uid?}` | `{pressed}` |
 | `submit` | `{tabId, uid, waitMs?}` | `{submissionRequested:true,status,action,method,fields,url,title}`；校验失败报错，status 为 `requested` 或 `handled_by_page`，不确认服务端保存成功 |
 | `upload` | `{tabId, uid?｜selector?, files:[{name,type,b64}]}` | `{uploaded,via}` |
 | `scroll` | `{tabId, uid?|to?|by?}` | `{scrollY,maxY}` |
@@ -68,7 +68,7 @@ curl -s -X POST localhost:8737/v1/session/$SID/command -H "Authorization: Bearer
 | `console` | `{tabId, limit?}` | `{messages:[{level,text}]}` |
 | `extract` | `{tabId, selector?, format?, maxChars?}` | `{content,truncated,totalChars}` |
 | `activate_tab` | `{tabId}` | `{activated}` — 唯一会抢焦点的命令 |
-| `session_end` | `{closeTabs?}` | `{closedTabs,releasedTabs}` — 默认只关自己开的，接管来的归还。closeTabs:false 归还全部页面。部分失败返回 cleanup_incomplete 和剩余编号 |
+| `session_end` | `{closeTabs?}` | `{closedTabs,releasedTabs}` — 默认关闭自己创建的后台标签，归还接管页和当前前台页。closeTabs:false 归还全部页面。部分失败返回 cleanup_incomplete 和剩余编号 |
 | `reload_extension` | — | `{reloading:true}` — 改完扩展代码让它自己重载(归属记录会清空) |
 
 ## 多浏览器路由
@@ -81,7 +81,7 @@ MCP 提供 `browser_list_browsers` 和 `browser_select_browser`，所有工具�
 
 ## 标签归属
 
-MCP 的 `browser_batch {tabId, steps, returnAll?}` 对应 WS/REST 的 `batch` action，在扩展内同一次标签排队中执行全部步骤。步骤的 `action` 支持 `fill`、`fill_form`、`click`、`select`、`press_key`、`submit`、`wait_for`、`snapshot`、`extract`、`scroll`，参数直接放在同一个步骤对象内。最多 20 步，出错停止；默认只返回最后一步数据及各步状态，`returnAll:true` 保留全部数据。失败返回 `failedStep`（从 1 起）、`completed`、`action`、`error` 和已完成的 `steps`，MCP 的 `isError:true`。批量填表的单字段错误也会停止后续步骤。已执行的操作不会回滚，不自动重试；同一标签的其他调用不能插入批次；其他标签仍可并行。
+MCP 的 `browser_batch {tabId, steps, returnAll?}` 对应 WS/REST 的 `batch` action，在扩展内同一次标签排队中执行全部步骤。步骤的 `action` 支持 `fill`、`fill_form`、`click`、`hover`、`select`、`press_key`、`submit`、`wait_for`、`snapshot`、`extract`、`scroll`，参数直接放在同一个步骤对象内。最多 20 步，出错停止；默认只返回最后一步数据及各步状态，`returnAll:true` 保留全部数据。失败返回 `failedStep`（从 1 起）、`completed`、`action`、`error` 和已完成的 `steps`，MCP 的 `isError:true`。批量填表的单字段错误也会停止后续步骤。已执行的操作不会回滚，不自动重试；同一标签的其他调用不能插入批次；其他标签仍可并行。
 
 命令只能作用于本会话**自己 `open_tab` 打开**或**明确 `attach_tab` 接管**的标签,其余一律报错。
 
@@ -97,7 +97,10 @@ MCP 的 `browser_batch {tabId, steps, returnAll?}` 对应 WS/REST 的 `batch` ac
 
 ## 并发语义
 
+v0.6.3 的 `background_links` 能力适用于点击、悬停和表单提交。后台输入前检查 Chrome 窗口与标签状态，前台标签返回 `tab_in_use`。普通新标签链接以目标地址直接打开。命名窗口、需要 opener 的链接、新窗口表单和同步脚本弹窗会触发人工接管。MCP 对已执行过部分步骤的批次返回 `errorInfo.outcome="partial"`，失败步骤的结果另见 `failedStepOutcome`。批次遇到新标签且有剩余步骤时，返回 `nextTabId` 并暂停，使用新快照继续。
+
 - 同一标签的命令在扩展侧**串行**排队;不同标签 / 不同会话**并行**。
+- `motion:"smooth"` 需要扩展的 `smooth_pointer` 能力，支持点击、悬停和对应的批量步骤。扩展只向目标控件派发少量 `pointermove` 和 `mousemove`，整段在同一次页面任务内完成。轨迹在目标内弯曲，微抖在落点前收敛。参考 [HumanMoveMouse 的位移曲线](https://github.com/Tomotsugu-dev/HumanMoveMouse/blob/main/src/humanmouse/models/trajectory_model.py) 和 [Peekaboo 的微抖设计](https://github.com/openclaw/Peekaboo/blob/main/docs/human-mouse-move.md)。
 - 全程不挂 `chrome.debugger`,所以没有"正在调试此浏览器"横条,代价是拿不到 `isTrusted:true` 的原生输入事件。
 - 合成 `press_key` 的 Enter 不触发浏览器默认提交,要提交表单用 `submit`(原生 `requestSubmit`,自动带 nonce)。
 - `screenshot` 默认保留当前选中的标签。非活动目标返回 `tab_inactive`，可用 snapshot/extract 继续。只有用户允许临时切换时才传 `allowTabSwitch:true`。扩展声明 `screenshot_no_switch` 能力；新版桥在截图前检查此能力。

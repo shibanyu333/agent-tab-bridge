@@ -82,6 +82,27 @@ function fixture({ height = 1500, viewH = 1000, message, capture, windowState = 
   return { api, chrome, tabs, trace, deleted, shots, cmd, browserWindow, windowUpdates, cleanup: () => { for (const t of timers) clearTimeout(t); } };
 }
 
+test('foreground tabs keep their selection and contents when an agent tries to write or clean up', async (t) => {
+  const f = fixture();
+  t.after(f.cleanup);
+  f.browserWindow.focused = true;
+  const s = f.api.ensureSession('s1', { name: 's1' });
+  f.chrome.windows.create = async () => ({ id: 7, tabs: [f.tabs.get(1)] });
+  await f.api.handlers.open_window(s, { url: 'https://test.invalid' });
+  await f.api.handlers.attach_tab(s, { tabId: 2 });
+  for (const action of ['fill', 'click', 'hover', 'submit', 'scroll', 'navigate', 'close_tab']) {
+    const reply = await f.cmd('s1', action, { tabId: 1, uid: 'opaque' });
+    assert.match(reply.error, /tab_in_use/);
+  }
+  assert.equal(f.trace.length, 0);
+  assert.equal((await f.cmd('s1', 'snapshot', { tabId: 1 })).ok, true);
+  assert.equal((await f.cmd('s1', 'click', { tabId: 2, uid: 'opaque' })).ok, true);
+  const cleanup = await f.cmd('s1', 'session_end');
+  assert.equal(cleanup.data.releasedTabs, 2);
+  assert.deepEqual(f.deleted, []);
+  assert.equal(f.tabs.get(1).active, true);
+});
+
 test('same-tab commands serialize, different tabs remain concurrent', async (t) => {
   const gate = deferred();
   const started = deferred();

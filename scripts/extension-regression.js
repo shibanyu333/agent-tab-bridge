@@ -17,6 +17,7 @@ import { VERSION } from '../bridge/version.js';
 import { extensionIdForPath } from '../bridge/extension-identity.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const executablePath = process.env.CHROME_EXECUTABLE || chromium.executablePath();
 const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'atb-extension-test-'));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let context, context2, bridge, socket, site, mcpClient;
@@ -35,7 +36,7 @@ try {
   const health = async () => (await fetch(`http://127.0.0.1:${port}/healthz`)).json();
   for (let i = 0; i < 100; i++) { try { await health(); break; } catch { await sleep(30); } }
   context = await chromium.launchPersistentContext(path.join(dir, 'profile'), {
-    executablePath: process.env.CHROME_EXECUTABLE,
+    executablePath,
     headless: true, viewport: null,
     ignoreDefaultArgs: ['--disable-extensions'],
     args: ['--window-size=1000,1000', `--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
@@ -52,7 +53,36 @@ try {
     res.setHeader('content-type', 'text/html; charset=utf-8');
     if (req.url === '/complex') return res.end(`<style>.contents{display:contents}.conversion{cursor:pointer}</style><app-root class="contents"><main class="contents"><button>Save campaign</button><a href="/tall" target="_blank">View report</a><a onclick="this.textContent='Quote opened'">Request quote</a><div class="conversion" onclick="this.textContent='Conversion opened'"><span>Conversion details</span></div><section tabindex="0"><button>Nested action</button></section></main></app-root>`);
     if (req.url.startsWith('/submitted')) return res.end('<h1>Submitted</h1>');
+    if (req.url === '/background') return res.end(`
+      <base target="_blank">
+      <a href="/tall"><span tabindex="0">Report</span></a>
+      <a href="/tall" target="custom">Named link</a>
+      <button id="popup">Popup</button>
+      <button id="dynamic">Dynamic link</button>
+      <button id="verify">Verify</button>
+      <form target="_self"><input aria-label="Example"><button formtarget="_blank">New window</button></form>
+      <script>
+        window.originalOpen = window.open;
+        document.querySelector('#popup').addEventListener('click', () => window.open('/tall'));
+        document.querySelector('#dynamic').onclick = () => document.querySelector('a').click();
+        document.querySelector('#verify').onclick = () => document.body.innerHTML = '<h1>请完成真人验证</h1>';
+      </script>`);
     if (req.url === '/tall') return res.end('<style>html,body{margin:0;padding:0}header{height:1000px;background:red}footer{height:500px;background:lime}</style><header>Top</header><footer>Bottom</footer>');
+    if (req.url === '/pointer') return res.end(`
+      <button id="target" style="width:160px;height:48px">Pointer target</button>
+      <div id="cover" hidden style="position:fixed;inset:0;z-index:1"></div>
+      <script>
+        window.pointerEvents = [];
+        const target = document.getElementById('target');
+        for (const type of ['pointerover','pointermove','mousemove','mouseenter','mousedown','click']) {
+          target.addEventListener(type, (event) => {
+            if (window.pointerEvents.length < 40) {
+              window.pointerEvents.push({ type, x: event.clientX, y: event.clientY, trusted: event.isTrusted });
+            }
+            if (type === 'pointermove' && window.coverOnMove) document.getElementById('cover').hidden = false;
+          });
+        }
+      </script>`);
     res.end('<form action="/submitted"><input name="title" required aria-label="Title"><input name="upload" type="file"><input type="hidden" name="_wpnonce" value="synthetic"><button>Submit</button></form>');
   });
   site.listen(0, '127.0.0.1'); await once(site, 'listening');
@@ -112,6 +142,138 @@ try {
   const stillOpen = await worker.evaluate(async (id) => (await chrome.tabs.query({})).some((tab) => tab.id === id), lookup.tabId);
   assert.equal(stillOpen, false);
   console.log('PASS: completed lookup closed while the session continues on its original form');
+
+  const pointerTabs = await Promise.all([0, 1].map(async () => {
+    const opened = JSON.parse(await mcpCall('browser_open_tab', { url: base + '/pointer', snapshot: true }));
+    const uid = opened.snapshot.text.split('\n').find((line) => line.includes('button "Pointer target"')).split(']')[0].split('[')[1];
+    return { tabId: opened.tabId, uid };
+  }));
+  const [clickTarget, hoverTarget] = pointerTabs;
+  const selectedTab = () => worker.evaluate(async () => (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0].id);
+  const foreground = await selectedTab();
+  assert.ok(pointerTabs.every(({ tabId }) => tabId !== foreground));
+  const pointerEvents = async ({ tabId }) => JSON.parse(await mcpCall('browser_evaluate', {
+    tabId, fn: '() => window.pointerEvents.splice(0)',
+  })).value;
+
+  await mcpCall('browser_click', clickTarget);
+  assert.deepEqual((await pointerEvents(clickTarget)).map(({ type }) => type), ['pointerover', 'mousedown', 'click']);
+  await Promise.all([
+    mcpCall('browser_click', { ...clickTarget, motion: 'smooth' }),
+    mcpCall('browser_hover', { ...hoverTarget, motion: 'smooth' }),
+  ]);
+  const [clickEvents, hoverEvents] = await Promise.all(pointerTabs.map(pointerEvents));
+  for (const events of [clickEvents, hoverEvents]) {
+    assert.equal(events[0].type, 'pointerover');
+    const moves = events.filter(({ type }) => type === 'pointermove');
+    assert.ok(moves.length >= 3 && moves.length <= 10);
+    assert.ok(new Set(moves.map(({ x, y }) => x + ',' + y)).size >= 3);
+    assert.equal(moves.every(({ trusted }) => !trusted), true);
+    assert.equal(events.filter(({ type }) => type === 'mousemove').length, moves.length);
+  }
+  assert.deepEqual(clickEvents.slice(-2).map(({ type }) => type), ['mousedown', 'click']);
+  assert.equal(clickEvents.at(-3).type, 'mousemove');
+  assert.deepEqual([clickEvents.at(-3).x, clickEvents.at(-3).y], [clickEvents.at(-2).x, clickEvents.at(-2).y]);
+  assert.deepEqual([clickEvents.at(-1).x, clickEvents.at(-1).y], [clickEvents.at(-2).x, clickEvents.at(-2).y]);
+  assert.equal(hoverEvents[1].type, 'mouseenter');
+  assert.equal(hoverEvents.some(({ type }) => type === 'click'), false);
+
+  await mcpCall('browser_batch', { tabId: clickTarget.tabId, steps: [{ action: 'click', uid: clickTarget.uid, motion: 'smooth' }] });
+  assert.ok((await pointerEvents(clickTarget)).some(({ type }) => type === 'pointermove'));
+  const elapsed = { direct: [], smooth: [] };
+  for (let round = 0; round < 15; round++) {
+    for (const mode of round % 2 ? ['smooth', 'direct'] : ['direct', 'smooth']) {
+      const started = performance.now();
+      await mcpCall('browser_click', mode === 'smooth' ? { ...clickTarget, motion: 'smooth' } : clickTarget);
+      elapsed[mode].push(performance.now() - started);
+    }
+  }
+  const median = (times) => times.sort((a, b) => a - b)[Math.floor(times.length / 2)].toFixed(2);
+  console.log('PASS: real Chrome background click and hover in parallel, smooth batch click, median MCP click over 15 pairs (ms): direct %s, smooth %s',
+    median(elapsed.direct), median(elapsed.smooth));
+
+  await pointerEvents(clickTarget);
+  await mcpCall('browser_evaluate', { tabId: clickTarget.tabId, fn: '() => { window.coverOnMove = true; }' });
+  const covered = await mcpClient.callTool({ name: 'browser_click', arguments: { ...clickTarget, motion: 'smooth' } });
+  assert.equal(covered.isError, true);
+  assert.equal(covered.structuredContent.error.outcome, 'unknown');
+  assert.match(covered.content[0].text, /pointer_motion_interrupted: element_obscured/);
+  const coveredEvents = await pointerEvents(clickTarget);
+  assert.ok(coveredEvents.some(({ type }) => type === 'pointermove'));
+  assert.equal(coveredEvents.some(({ type }) => type === 'click' || type === 'mousedown'), false);
+  const evaluateTab = async (tabId, fn) => JSON.parse(await mcpCall('browser_evaluate', { tabId, fn })).value;
+  await evaluateTab(hoverTarget.tabId, `() => {
+    const target = document.querySelector('#target');
+    target.onclick = () => { document.querySelector('#cover').hidden = false; };
+  }`);
+  const double = await mcpClient.callTool({ name: 'browser_click', arguments: { ...hoverTarget, motion: 'smooth', dblClick: true } });
+  assert.equal(double.isError, true);
+  assert.match(double.content[0].text, /first_click_only/);
+  assert.equal((await pointerEvents(hoverTarget)).filter(({ type }) => type === 'click').length, 1);
+  await evaluateTab(hoverTarget.tabId, `() => {
+    document.querySelector('#cover').hidden = true;
+    const target = document.querySelector('#target');
+    target.onpointermove = () => { target.disabled = true; };
+  }`);
+  const disabled = await mcpClient.callTool({ name: 'browser_click', arguments: { ...hoverTarget, motion: 'smooth' } });
+  assert.equal(disabled.structuredContent.error.outcome, 'unknown');
+  assert.equal((await pointerEvents(hoverTarget)).some(({ type }) => type === 'click'), false);
+  console.log('PASS: double-click stops at an overlay and motion interruption reports an uncertain outcome');
+  assert.equal(await selectedTab(), foreground);
+  assert.deepEqual(await worker.evaluate(() => globalThis.activated), []);
+  await Promise.all(pointerTabs.map(({ tabId }) => mcpCall('browser_close_tab', { tabId })));
+  console.log('PASS: a control covered during movement receives no click, and the foreground tab was never switched');
+
+  const background = JSON.parse(await mcpCall('browser_open_tab', { url: base + '/background', snapshot: true }));
+  const backgroundId = background.tabId;
+  const control = (label) => {
+    const line = background.snapshot.text.split('\n').find((row) => row.includes('[') && row.includes('"' + label + '"'));
+    assert.ok(line, label);
+    return { tabId: backgroundId, uid: line.match(/\[([^\]]+)\]/)[1] };
+  };
+  const pagesBefore = context.pages().length;
+  const report = JSON.parse(await mcpCall('browser_click', { ...control('Report'), motion: 'smooth', snapshot: true }));
+  assert.equal(report.status, 'opened_in_background');
+  assert.equal(report.sourceTabId, backgroundId);
+  assert.match(report.snapshot.text, /Bottom/);
+  assert.match(await mcpCall('browser_extract', { tabId: report.tabId }), /Bottom/);
+  await mcpCall('browser_close_tab', { tabId: report.tabId });
+  const batchError = async (steps) => {
+    const response = await mcpClient.callTool({ name: 'browser_batch', arguments: { tabId: backgroundId, steps } });
+    assert.equal(response.isError, true);
+    return JSON.parse(response.content[0].text);
+  };
+  const paused = await batchError([
+    { action: 'hover', uid: control('Report').uid, motion: 'smooth' },
+    { action: 'click', uid: control('Report').uid },
+    { action: 'fill', uid: control('Example').uid, text: 'unexpected' },
+  ]);
+  assert.equal(paused.completed, 2);
+  assert.equal(paused.errorInfo.outcome, 'partial');
+  assert.equal(await evaluateTab(backgroundId, '() => document.querySelector("input").value'), '');
+  await mcpCall('browser_close_tab', { tabId: paused.nextTabId });
+  const partial = await batchError([
+    { action: 'fill', uid: control('Example').uid, text: 'already written' },
+    { action: 'submit', uid: control('New window').uid },
+  ]);
+  assert.equal(partial.completed, 1);
+  assert.equal(partial.errorInfo.outcome, 'partial');
+  assert.equal(partial.failedStepOutcome, 'not_started');
+  assert.equal(partial.nextAction, 'handoff');
+  assert.equal(await evaluateTab(backgroundId, '() => document.querySelector("input").value'), 'already written');
+  for (const label of ['Named link', 'New window', 'Popup', 'Dynamic link', 'Verify']) {
+    const response = await mcpClient.callTool({ name: 'browser_click', arguments: control(label) });
+    assert.equal(response.isError, true, label);
+    assert.equal(response.structuredContent.error.nextAction, 'handoff', label);
+    assert.equal(await evaluateTab(backgroundId, '() => window.open === window.originalOpen'), true);
+  }
+  assert.match(await mcpCall('browser_extract', { tabId: backgroundId }), /请完成真人验证/);
+  assert.equal(context.pages().length, pagesBefore);
+  assert.equal(await selectedTab(), foreground);
+  assert.deepEqual(await worker.evaluate(() => globalThis.activated), []);
+  await mcpCall('browser_close_tab', { tabId: backgroundId });
+  console.log('PASS: background links, popup and verification handoff, partial batches, zero tab activations');
+
   const batchSnap = batchTab.snapshot.text;
   const batchInput = batchSnap.match(/\[([^\]]+)\] input\(text\)/)[1];
   const batchSubmit = batchSnap.match(/\[([^\]]+)\] button "Submit"/)[1];
@@ -189,7 +351,7 @@ try {
   console.log('PASS: real extension handles display:contents/custom controls, opens a native window and restores minimized screenshots');
 
   const profileOptions = {
-    executablePath: process.env.CHROME_EXECUTABLE,
+    executablePath,
     headless: true, viewport: null,
     ignoreDefaultArgs: ['--disable-extensions'],
     args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`],
@@ -241,6 +403,13 @@ try {
   const userPage = await context.newPage(); await userPage.goto(base + '/#user-page');
   const adopted = await cmd('attach_tab', { match: base + '/#user-page' });
   assert.equal(adopted.adopted, true);
+  const userSnap = await cmd('snapshot', { tabId: adopted.tabId });
+  const fieldUid = userSnap.text.match(/\[([^\]]+)\] input\(text\)/)[1];
+  await userPage.locator('input[name=title]').fill('User draft');
+  assert.equal(await selectedTab(), adopted.tabId);
+  await assert.rejects(cmd('fill', { tabId: adopted.tabId, uid: fieldUid, text: 'agent write' }), /tab_in_use/);
+  assert.equal(await userPage.locator('input[name=title]').inputValue(), 'User draft');
+  console.log('PASS: foreground user input is preserved and reads stay available');
   const detached = once(socket, 'close'); socket.close(); await detached;
   for (let i = 0; i < 50; i++) {
     const sessions = await worker.evaluate(async () => (await chrome.storage.session.get('atbState')).atbState);

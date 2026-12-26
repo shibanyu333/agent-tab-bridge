@@ -122,6 +122,14 @@ After upgrading, restart the bridge, reload the extension in **each** Chrome pro
 
 Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) → `submit_form` → `wait_for` → `snapshot`.
 
+### Background input in v0.6.3
+
+Pass `motion:"smooth"` to `browser_click`, `browser_hover` or either action in `browser_batch` for a short synthetic pointer path inside the control. Points are dispatched in one task. The OS cursor stays in place. Omit the option for direct interaction.
+
+- Ordinary HTTP(S) links with `target="_blank"` open in an inactive tab. Pass `snapshot:true` to `browser_click` to receive the new `tabId` and snapshot together. A batch with more steps pauses and returns `nextTabId`.
+- Inputs, navigation and ordinary close requests return `tab_in_use` when the user has the target selected in a focused window. Snapshots and extracts remain available.
+- A guarded popup, a form targeting another window or a recognized verification prompt returns `handoff_required`. Keep the page and inspect the result before resuming. Partial batches report `completed` and, for a failed step, `failedStepOutcome`.
+
 For fast Agent workflows, use `browser_snapshot {tabId, selector:"form", interactiveOnly:true}` to get controls without page prose, then `browser_batch` to run known steps in one MCP tool call. For example, `fill_form → submit → wait_for → extract` takes one Agent call instead of four. Each step uses its normal parameters plus `action` (without the `browser_` prefix); `tabId` is shared. Up to 20 steps run in order. The default response includes step statuses and only the final result; `returnAll:true` includes every result. A failed step or field stops the batch, with the failed step and completed count reported. Completed actions are not rolled back: inspect before retrying. Batches hold one extension tab queue across every step; they do not roll back already-completed effects.
 
 These additions require reconnecting the MCP client; `interactiveOnly` also requires reloading the extension and refreshing previously injected pages.
@@ -154,7 +162,7 @@ npm run test:extension        # real unpacked extension + automatic connection/u
 
 ## Screenshots & interruption
 
-- Snapshot, click, fill and extract operate on the target document. A site can open a tab or popup in response to a click. Use `browser_open_tab` for an ordinary link with a known destination that opens a new tab.
+- Popup protection covers synchronous calls to the page's current `window.open` during DOM input. Delayed site scripts, saved references to browser functions and arbitrary `browser_evaluate` code can still affect the UI. Use `browser_open_tab` for known destinations.
 - Screenshots capture the selected tab in its own window, including an unfocused window. An inactive target returns `tab_inactive`. Continue with a snapshot or extract. Set `allowTabSwitch:true` only when the user explicitly permits a temporary switch. Restoring a minimized window requires separate permission via `restoreWindow:true`.
   - `fullPage:true` scrolls and stitches slices (up to 12 viewport heights), hiding fixed/sticky elements after the first slice.
 
@@ -279,6 +287,14 @@ codex mcp get tab-bridge
 
 典型流程：`open_tab` → `snapshot`（拿 uid）→ `click`/`fill`（用 uid）→ `submit_form` → `wait_for` → `snapshot`。
 
+### v0.6.3 后台输入
+
+在 `browser_click`、`browser_hover` 或 `browser_batch` 的 `click`、`hover` 步骤传入 `motion:"smooth"`，扩展会在控件内一次派发一小段合成轨迹，系统光标留在原位。普通点击可省略此参数。
+
+- 普通 HTTP(S) 新标签链接会在后台打开，返回 `opened_in_background` 和新 `tabId`。给 `browser_click` 加上 `snapshot:true` 可同时取得结果页快照。批量操作还有后续步骤时会暂停，使用 `nextTabId` 读取新快照。
+- 用户正在前台操作目标标签时，输入、导航和普通关闭请求返回 `tab_in_use`，仍可读取快照和正文。
+- 弹窗、另开窗口的表单和识别到的真人验证提示会返回 `handoff_required`。保留页面交给用户，恢复前先核对结果。批量中断时检查 `completed` 和失败步骤的 `failedStepOutcome`。
+
 ## Agent 快速调用
 
 找控件时，用 `browser_snapshot {tabId, selector:"form", interactiveOnly:true}` 省略正文，只读取交互控件。读取成功提示等正文信息仍用普通快照、`wait_for` 或 `extract`。
@@ -329,7 +345,7 @@ npm run test:extension        # 临时配置的真实扩展、自动连接、上
 
 ## 关于"截图"与打扰
 
-- 快照、点击、填写和提取在目标页面执行。网站可能在点击后打开标签页或弹窗。只需访问已知网址的新标签链接时，使用 `browser_open_tab` 在后台打开。
+- 弹窗保护覆盖 DOM 输入期间同步调用的 `window.open`。网站延时脚本、预先保存的函数引用和任意 `browser_evaluate` 代码仍可能影响界面。访问已知网址可使用 `browser_open_tab`。
 - 截图默认只截目标窗口已选中的标签，后台窗口也适用。遇到 `tab_inactive` 或 `window_minimized` 时，用快照或提取继续。只有用户明确允许临时切标签时才传 `allowTabSwitch:true`。临时显示最小化窗口须单独设置 `restoreWindow:true`。
   - `fullPage:true` 滚动分片再拼接（最多 12 屏），第一片之后隐藏固定/粘性元素。
 

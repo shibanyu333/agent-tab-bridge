@@ -12,11 +12,69 @@
   const documentId = [...crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16)).join('-');
   const els = new Map(); // uid -> WeakRef<Element>
   const ops = {};
+  let popupBlocked = false;
+
+  function dispatch(msg) {
+    if (!Object.hasOwn(ops, msg.op)) throw new Error('unknown op: ' + msg.op);
+    if (!msg.backgroundOnly) return ops[msg.op](msg);
+    if (msg.op !== 'scroll' && needsVerification()) {
+      throw new Error('handoff_required: 页面正在请求人工验证，请保留当前任务');
+    }
+
+    // Input operations here are synchronous. Always restore the page's open()
+    // in the same task, even when the target disappears or validation fails.
+    const begin = new Event('atb:begin-action', { cancelable: true });
+    if (window.dispatchEvent(begin)) throw new Error('handoff_required: 当前页面无法启用后台弹窗保护');
+    popupBlocked = false;
+    const onBlocked = () => { popupBlocked = true; };
+    window.addEventListener('atb:popup-blocked', onBlocked, true);
+    window.addEventListener('click', guardNavigation, true);
+    window.addEventListener('submit', guardNavigation, true);
+    let result;
+    try {
+      result = ops[msg.op](msg);
+    } finally {
+      window.removeEventListener('click', guardNavigation, true);
+      window.removeEventListener('submit', guardNavigation, true);
+      window.removeEventListener('atb:popup-blocked', onBlocked, true);
+      window.dispatchEvent(new Event('atb:end-action'));
+    }
+    if (popupBlocked) throw new Error('popup_interrupted: 页面请求打开窗口，请先检查页面状态并交给用户处理');
+    if (msg.op !== 'scroll' && needsVerification()) {
+      throw new Error('verification_interrupted: 操作后页面请求人工验证，请保留页面并核对结果');
+    }
+    return result;
+  }
+
+  // Page handlers sometimes trigger a second link or submit from a button.
+  function guardNavigation(event) {
+    const target = event.composedPath()[0];
+    if (!(target instanceof Element)) return;
+    try {
+      if (event.type === 'submit') {
+        checkSubmitTarget(target, event.submitter);
+        return;
+      }
+      if (!backgroundLink(target)) return;
+    } catch {
+      // A nested native action needs the same restrictions as the outer one.
+    }
+    event.preventDefault();
+    popupBlocked = true;
+  }
+
+  function needsVerification() {
+    const prompt = /^(?:请完成真人验证|请验证您是人类|verify (?:that )?you(?: are|'re) (?:a )?human|confirm you(?: are|'re) (?:a )?human)[.!。！]?$/i;
+    const heading = document.querySelector('h1, [role="dialog"] [role="heading"]');
+    if (heading && isVisible(heading) && prompt.test(heading.innerText.trim())) return true;
+    const body = document.body;
+    return body?.childElementCount === 0 && prompt.test(body.textContent.trim());
+  }
 
   const messageHandler = (msg, _sender, sendResponse) => {
     if (!msg || !msg.__atb) return;
     Promise.resolve()
-      .then(() => (ops[msg.op] ? ops[msg.op](msg) : Promise.reject(new Error('unknown op: ' + msg.op))))
+      .then(() => dispatch(msg))
       .then((data) => sendResponse({ ok: true, data }))
       .catch((e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
     return true; // 异步响应
@@ -255,56 +313,183 @@
     if (!['input', 'textarea', 'select'].includes(tag) && !el.isContentEditable) throw new Error('element_not_editable: 请选择可填写控件');
   }
 
-  function assertClickable(el) {
-    assertEnabled(el);
-    if (!isVisible(el) || el.closest('[inert]')) throw new Error('element_hidden: 控件当前不可见，请重新读取页面');
-    const doc = el.ownerDocument;
-    const view = doc.defaultView;
-    const r = el.getBoundingClientRect();
-    const x = Math.max(0, Math.min(view.innerWidth - 1, r.x + r.width / 2));
-    const y = Math.max(0, Math.min(view.innerHeight - 1, r.y + r.height / 2));
+  function hitsElement(el, { x, y }) {
     const root = el.getRootNode();
-    const hit = (root.elementFromPoint ? root : doc).elementFromPoint(x, y);
-    if (!hit || (hit !== el && !el.contains(hit))) throw new Error('element_obscured: 控件被其他内容遮挡，请先处理弹窗或重新读取页面');
+    const hit = (root.elementFromPoint ? root : el.ownerDocument).elementFromPoint(x, y);
+    return hit === el || el.contains(hit);
   }
 
-  function fireP(el, type, detail = 1) {
-    const r = el.getBoundingClientRect();
+  function assertPointerTarget(el, point) {
+    if (!el.isConnected || !isVisible(el) || el.closest('[inert]')) throw new Error('element_hidden: 控件当前不可见，请重新读取页面');
+    if (!point) {
+      const view = el.ownerDocument.defaultView;
+      const r = el.getBoundingClientRect();
+      point = {
+        x: Math.max(0, Math.min(view.innerWidth - 1, r.x + r.width / 2)),
+        y: Math.max(0, Math.min(view.innerHeight - 1, r.y + r.height / 2)),
+      };
+    }
+    if (!hitsElement(el, point)) throw new Error('element_obscured: 控件被其他内容遮挡，请先处理弹窗或重新读取页面');
+    return point;
+  }
+
+  function assertClickable(el, point) {
+    assertEnabled(el);
+    return assertPointerTarget(el, point);
+  }
+
+  function fireP(el, type, detail = 1, point) {
+    if (!point) {
+      const r = el.getBoundingClientRect();
+      point = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }
+    const down = type === 'pointerdown' || type === 'mousedown';
     const init = {
-      bubbles: true, cancelable: true, composed: true, view: window,
-      clientX: r.x + r.width / 2, clientY: r.y + r.height / 2, button: 0, detail,
+      bubbles: type !== 'mouseenter', cancelable: type !== 'mouseenter', composed: true, view: el.ownerDocument.defaultView,
+      clientX: point.x, clientY: point.y, button: type === 'pointermove' ? -1 : 0,
+      buttons: down ? 1 : 0, detail,
     };
     el.dispatchEvent(
-      type.startsWith('pointer')
+      type.startsWith('pointer') || type === 'click'
         ? new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true })
         : new MouseEvent(type, init)
     );
   }
 
-  ops.click = ({ uid, dblClick }) => {
+  const entryEvents = ['pointerover', 'mouseover'];
+
+  function verifyMotionTarget(el, point) {
+    try {
+      assertPointerTarget(el, point);
+    } catch (error) {
+      throw new Error(`pointer_motion_interrupted: ${error.message}`);
+    }
+  }
+
+  function moveWithin(el, end, entryTypes) {
+    const r = el.getBoundingClientRect();
+    const view = el.ownerDocument.defaultView;
+    const left = end.x - Math.max(0, r.left);
+    const right = Math.min(view.innerWidth - 1, r.right) - end.x;
+    const top = end.y - Math.max(0, r.top);
+    const bottom = Math.min(view.innerHeight - 1, r.bottom) - end.y;
+    const offsetX = left >= right ? -left : right;
+    const offsetY = top >= bottom ? -top : bottom;
+    const horizontal = Math.abs(offsetX) >= Math.abs(offsetY);
+    const edge = horizontal ? offsetX : offsetY;
+    const offset = Math.sign(edge) * Math.min(36, Math.abs(edge) * 0.8);
+    const distance = Math.abs(offset);
+    const crossRoom = horizontal ? Math.min(top, bottom) : Math.min(left, right);
+    const bend = Math.max(0, Math.min(2, distance / 12, crossRoom / 2));
+    const jitter = Math.min(0.35, bend / 2);
+    const steps = distance < 1 ? 0 : Math.max(3, Math.ceil(distance / 4));
+    let entered = false;
+
+    // Sample a minimum-jerk curve in one task so hidden tabs need no timers.
+    for (let i = 0; i <= steps && !popupBlocked; i++) {
+      let point = end;
+      if (i < steps) {
+        const t = i / steps;
+        const progress = t ** 3 * (10 + t * (-15 + 6 * t));
+        const along = offset * (1 - progress);
+        const across = Math.sin(Math.PI * t) * (bend + (Math.random() * 2 - 1) * jitter);
+        point = { x: end.x + (horizontal ? along : across), y: end.y + (horizontal ? across : along) };
+        if (!hitsElement(el, point)) continue;
+      } else {
+        verifyMotionTarget(el, end);
+      }
+      if (!entered) {
+        for (const type of entryTypes) fireP(el, type, 1, point);
+        entered = true;
+        if (i === steps) verifyMotionTarget(el, end);
+        else if (!hitsElement(el, point)) continue;
+      }
+      fireP(el, 'pointermove', 0, point);
+      fireP(el, 'mousemove', 0, point);
+    }
+  }
+
+  function opensContext(el, target) {
+    const name = target ?? el.ownerDocument.querySelector('base[target]')?.target ?? '';
+    return !['', '_self', '_parent', '_top'].includes(name.toLowerCase());
+  }
+
+  function checkSubmitTarget(form, submitter) {
+    const target = submitter?.getAttribute('formtarget') ?? form.getAttribute('target');
+    if (opensContext(form, target)) throw new Error('handoff_required: 表单会打开另一个窗口，已暂停提交');
+  }
+
+  function backgroundLink(el) {
+    const control = el.closest('button,input');
+    if (control?.form && ['submit', 'image'].includes(control.type)) checkSubmitTarget(control.form, control);
+    if (control?.type === 'file' || el.closest('label')?.control?.type === 'file') {
+      throw new Error('handoff_required: 文件选择请使用 browser_upload_file');
+    }
+    const link = el.closest('a[href],area[href]');
+    if (!link) return;
+    const target = link.getAttribute('target') ?? link.ownerDocument.querySelector('base[target]')?.target ?? '';
+    if (/^javascript:\s*(?:void\s*\(\s*0\s*\))?\s*;?\s*$/i.test(link.getAttribute('href'))) return;
+    const url = new URL(link.getAttribute('href'), link.baseURI);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || link.hasAttribute('download')) {
+      throw new Error('handoff_required: 此链接可能启动外部应用、脚本或下载');
+    }
+    if (!opensContext(link, target)) return;
+    if (target.toLowerCase() !== '_blank' || link.hasAttribute('onclick') || link.relList.contains('opener')) {
+      throw new Error('handoff_required: 此链接需要页面自身的窗口交互');
+    }
+    return { status: 'background_link', url: url.href };
+  }
+
+  function click({ uid, dblClick }, smooth = false) {
     const el = getEl(uid);
     assertEnabled(el);
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    assertClickable(el);
-    ['pointerover', 'mouseover', 'pointerdown', 'mousedown'].forEach((t) => fireP(el, t));
-    el.focus?.();
-    ['pointerup', 'mouseup'].forEach((t) => fireP(el, t));
-    el.click();
-    if (dblClick) {
-      if (!el.isConnected) return { clicked: uid, status: 'first_click_only', note: '首次点击后控件已移除；请读取当前页面，不重复操作' };
-      ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach((t) => fireP(el, t, 2));
-      el.click();
-      fireP(el, 'dblclick', 2);
+    const center = assertClickable(el);
+    const link = backgroundLink(el);
+    if (link) return link;
+    if (smooth) {
+      moveWithin(el, center, entryEvents);
+    } else {
+      entryEvents.forEach((t) => fireP(el, t));
     }
+    for (let count = 1; count <= (dblClick ? 2 : 1) && !popupBlocked; count++) {
+      try {
+        assertClickable(el, center);
+        if (backgroundLink(el)) throw new Error('链接目标已变化');
+        fireP(el, 'pointerdown', count, center);
+        fireP(el, 'mousedown', count, center);
+        el.focus?.({ preventScroll: true });
+        fireP(el, 'pointerup', count, center);
+        fireP(el, 'mouseup', count, center);
+        assertClickable(el, center);
+        if (backgroundLink(el)) throw new Error('链接目标已变化');
+      } catch (error) {
+        if (count === 2) return { clicked: uid, status: 'first_click_only', note: '首次点击后控件已变化，请检查页面结果', reason: error.message };
+        throw new Error(`pointer_motion_interrupted: ${error.message}`);
+      }
+      if (popupBlocked) break;
+      if (smooth) fireP(el, 'click', count, center);
+      else el.click();
+    }
+    if (dblClick && el.isConnected && !popupBlocked) fireP(el, 'dblclick', 2, center);
     return { clicked: uid, tag: el.tagName.toLowerCase(), status: 'dispatched', note: '点击已触发；请读取页面反馈确认结果' };
-  };
+  }
 
-  ops.hover = ({ uid }) => {
+  function hover({ uid }, smooth = false) {
     const el = getEl(uid);
     el.scrollIntoView({ block: 'center', behavior: 'instant' });
-    ['pointerover', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'].forEach((t) => fireP(el, t));
+    if (smooth) {
+      moveWithin(el, assertPointerTarget(el), [...entryEvents, 'mouseenter']);
+    } else {
+      [...entryEvents, 'mouseenter', 'pointermove', 'mousemove'].forEach((t) => fireP(el, t));
+    }
     return { hovered: uid };
-  };
+  }
+
+  ops.click = click;
+  ops.hover = hover;
+  ops.smooth_click = (msg) => click(msg, true);
+  ops.smooth_hover = (msg) => hover(msg, true);
 
   function fillEl(el, text) {
     assertWritable(el);
@@ -359,6 +544,7 @@
     });
     if (targets.some((t) => t.error)) return fields.map((f, i) => ({ uid: f.uid, error: targets[i].error || 'validation_failed: 其他字段无效，本字段未修改', skipped: !targets[i].error }));
     return fields.map((f, i) => {
+      if (popupBlocked) return { uid: f.uid, skipped: true, error: 'popup_interrupted: 页面请求打开窗口' };
       try { return { uid: f.uid, ...fillEl(targets[i].el, f.value) }; }
       catch (e) { return { uid: f.uid, error: String(e.message || e) }; }
     });
@@ -472,6 +658,7 @@
     const isSubmitter =
       (tag === 'button' && (el.type || 'submit') === 'submit') ||
       (tag === 'input' && ['submit', 'image'].includes((el.type || '').toLowerCase()));
+    checkSubmitTarget(form, isSubmitter ? el : null);
     let submitEvent;
     const invalidFields = [];
     const onSubmit = (event) => { submitEvent = event; };
