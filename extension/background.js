@@ -105,7 +105,7 @@ async function connect() {
 }
 function registerBrowser(socket = ws) {
   socket?.send(JSON.stringify({ type: 'register', role: 'extension', version: chrome.runtime.getManifest().version, name: browserIdentity?.name,
-    capabilities: ['snapshot_layout_containers', 'nested_controls', 'native_window', 'screenshot_restore', 'screenshot_no_switch', 'atomic_batch', 'command_deadline', 'smooth_pointer', 'background_links'] }));
+    capabilities: ['snapshot_layout_containers', 'nested_controls', 'native_window', 'screenshot_restore', 'screenshot_no_switch', 'atomic_batch', 'command_deadline', 'smooth_pointer', 'background_links', 'snapshot_match'] }));
 }
 function scheduleReconnect() {
   setTimeout(connect, reconnectDelay);
@@ -663,9 +663,9 @@ const handlers = {
     return { activated: tabId };
   },
 
-  async snapshot(s, { tabId, maxChars, selector, interactiveOnly }) {
+  async snapshot(s, { tabId, maxChars, selector, interactiveOnly, match }) {
     owned(s, tabId);
-    const result = await callContent(tabId, { op: 'snapshot', maxChars, selector, interactiveOnly });
+    const result = await callContent(tabId, { op: 'snapshot', maxChars, selector, interactiveOnly, match });
     // A source update does not replace a content script already in a live page.
     if (result.text && result.contentVersion !== chrome.runtime.getManifest().version) throw new Error('page_script_upgrade_required: 当前页仍使用旧快照脚本，请先保留未保存内容，再刷新页面或重新打开；不要把旧脚本的空快照当成页面没有内容');
     return result;

@@ -104,7 +104,7 @@ Load the **same `extension/` directory** separately in each Chrome profile. Each
 
 After upgrading, restart the bridge, reload the extension in **each** Chrome profile, and reconnect the MCP client to load the new tools. Finish any pending browser operation before restarting the bridge.
 
-## Tools (28, all scoped to the calling session)
+## Tools (29, all scoped to the calling session)
 
 | | | |
 |---|---|---|
@@ -118,9 +118,15 @@ After upgrading, restart the bridge, reload the extension in **each** Chrome pro
 | `browser_submit_form` | `browser_upload_file` | `browser_scroll` |
 | `browser_evaluate` | `browser_wait_for` | `browser_console` |
 | `browser_extract` | `browser_activate_tab` | `browser_session_end` |
-| `browser_batch` | | |
+| `browser_batch` | `browser_read_tabs` | |
 
 Typical flow: `open_tab` → `snapshot` (get uids) → `click`/`fill` (by uid) → `submit_form` → `wait_for` → `snapshot`.
+
+### Focused snapshots and parallel reads in v0.7.0
+
+Use `snapshot: {selector: "form", match: "Save"}` on `browser_open_tab`, `browser_attach_tab`, `browser_navigate` or `browser_click` to get the matching controls and their UIDs in one call. A string in `match` filters control names by case-insensitive substring. For a snapshot after attaching, the outer `match` locates the tab and the nested `snapshot.match` filters its controls. A failed follow-up read returns `snapshotError` alongside the action receipt. Retry only the read.
+
+Use `browser_read_tabs` to read up to eight distinct owned tabs in one Chrome profile in parallel. Each item takes `tabId`, `action` (`extract` or `snapshot`), an optional `selector`, `maxChars` (default 4000, maximum 12000) and optional `waitFor: {selector, visible, timeoutMs}`. Results follow input order. Check each item's `ok`. A successful snapshot replaces that tab's previous UIDs. Use `extract` for text when you need to keep those UIDs.
 
 ### Background input in v0.6.3
 
@@ -275,7 +281,7 @@ codex mcp get tab-bridge
 
 升级时，先完成当前浏览器任务，再重启本地桥，在**每套** Chrome 中重载扩展，并重新连接 MCP 客户端加载新增工具。这里只修改了扩展和桥，不会自动安装进另一套真实 Chrome 配置。
 
-## agent 能用的工具（28 个，均限本会话）
+## agent 能用的工具（29 个，均限本会话）
 
 `browser_list_browsers` `browser_select_browser` `browser_bridge_status` `browser_open_window`
 `browser_open_tab` `browser_list_tabs` `browser_close_tab` `browser_attach_tab` `browser_detach_tab` `browser_navigate`
@@ -283,9 +289,26 @@ codex mcp get tab-bridge
 `browser_select` `browser_hover` `browser_press_key` `browser_submit_form` `browser_upload_file`
 `browser_scroll` `browser_evaluate` `browser_wait_for` `browser_console` `browser_extract`
 `browser_activate_tab` `browser_session_end`
-`browser_batch`
+`browser_batch` `browser_read_tabs`
 
 典型流程：`open_tab` → `snapshot`（拿 uid）→ `click`/`fill`（用 uid）→ `submit_form` → `wait_for` → `snapshot`。
+
+### v0.7.0 精简快照和并行读取
+
+打开、接管、导航或点击时，传 `snapshot: {selector: "form", match: "保存"}` 即可同时取得表单中名称含“保存”的控件和 UID。`match` 忽略大小写。接管时外层 `match` 用来找标签，`snapshot.match` 用来找控件。后续读取失败会保留操作回执与 `snapshotError`，只需重试读取。
+
+`browser_read_tabs` 一次并行读取同一 Chrome 配置下已持有的 1–8 个不同标签。下例从两个标签分别查找按钮和读取正文，调用时替换为实际标签编号。
+
+```json
+{
+  "reads": [
+    {"tabId": 101, "action": "snapshot", "selector": "form", "match": "保存"},
+    {"tabId": 102, "action": "extract", "selector": "#result", "waitFor": {"selector": "#result", "visible": true}}
+  ]
+}
+```
+
+每页 `maxChars` 默认 4000，最多 12000。结果按输入顺序返回，逐项检查 `ok`，只重试失败项。成功取得快照会更新该标签的 UID。只需正文时用 `extract` 即可保留已有 UID。
 
 ### v0.6.3 后台输入
 

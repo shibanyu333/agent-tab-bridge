@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateDir } from '../bridge/credentials.js';
-import { validateBatch, usesSmoothPointer, BATCH_BUDGET_MS } from '../extension/batch.js';
+import { validateBatch, usesSmoothPointer, usesSnapshotMatch, BATCH_BUDGET_MS } from '../extension/batch.js';
 import { VERSION, PROTOCOL_VERSION } from '../bridge/version.js';
 import { errorInfo } from './errors.js';
 
@@ -30,7 +30,7 @@ let ws = null;
 let seq = 0;
 let connecting = null;
 const pending = new Map();
-const smoothPointerSockets = new WeakSet();
+const bridgeCapabilities = new WeakMap();
 const browserRouting = new AsyncLocalStorage();
 let selectedBrowserId = process.env.ATB_BROWSER_ID || null;
 const resumeKey = crypto.randomUUID();
@@ -87,7 +87,7 @@ async function connectToBridge() {
       let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;
       if (m.type === 'registered') {
-        if (Array.isArray(m.capabilities) && m.capabilities.includes('smooth_pointer')) smoothPointerSockets.add(sock);
+        bridgeCapabilities.set(sock, new Set(Array.isArray(m.capabilities) ? m.capabilities : []));
         clearTimeout(timer);
         resolve();
       } else if (m.type === 'result') {
@@ -110,7 +110,11 @@ async function connectToBridge() {
 
 async function cmd(action, params = {}) {
   const socket = await ensureConnected();
-  if (usesSmoothPointer(action, params) && !smoothPointerSockets.has(socket)) {
+  const capabilities = bridgeCapabilities.get(socket);
+  if (usesSnapshotMatch(action, params) && !capabilities?.has('snapshot_match')) {
+    throw new Error('bridge_upgrade_required: 当前桥接服务缺少 snapshot_match，请重启桥接服务并重连 MCP');
+  }
+  if (usesSmoothPointer(action, params) && !capabilities?.has('smooth_pointer')) {
     throw new Error('bridge_upgrade_required: 正在运行的桥接服务缺少 smooth_pointer，请重启桥接服务并重连 MCP');
   }
   const browserId = browserRouting.getStore()?.browserId ?? selectedBrowserId;
@@ -144,7 +148,8 @@ async function cmd(action, params = {}) {
 const server = new McpServer({ name: 'agent-tab-bridge', version: VERSION }, {
   instructions: [
     'Keep actions in the background. Use browser_list_browsers first for multiple profiles and pin browserId for account-specific work.',
-    'Read existing tabs first. browser_attach_tab and browser_open_tab accept snapshot:true. A new snapshot invalidates old UIDs.',
+    'Read existing tabs first. On open, attach, navigate or click pass snapshot:true or snapshot:{selector,match} to find controls by name. A new snapshot invalidates old UIDs.',
+    'Use browser_read_tabs for concurrent reads of distinct owned tabs in one profile. Inspect each result and retry only failed reads.',
     'Use motion:"smooth" on click or hover for a short pointer path. On opened_in_background, inspect the returned tabId.',
     'Use browser_batch for known steps on one tab. On partial failure inspect completed and failedStepOutcome before retrying writes.',
     'Verify click or submit results with snapshot or extract. Use DOM reads for inactive and minimized pages.',
@@ -172,9 +177,19 @@ const run = (fn) => async (args) => {
   try { return await fn(args); } catch (error) { return errText(error); }
 };
 
-async function withSnapshot(opened) {
+const snapshotFields = {
+  selector: z.string().min(1).optional(),
+  match: z.string().trim().min(1).max(200).optional().describe('仅返回名称包含关键词的控件，忽略大小写'),
+  interactiveOnly: z.boolean().optional(),
+  maxChars: z.number().int().min(1).max(200000).optional(),
+};
+const afterAction = z.union([z.boolean(), z.strictObject(snapshotFields)]).optional()
+  .describe('true 返回快照，也可传 {selector,match,interactiveOnly,maxChars} 限定范围，默认上限 12000 字符');
+
+async function withSnapshot(opened, snapshot) {
   try {
-    const inspection = await cmd('snapshot', { tabId: opened.tabId, maxChars: 12000 });
+    const options = snapshot === true ? {} : snapshot;
+    const inspection = await cmd('snapshot', { tabId: opened.tabId, maxChars: 12000, ...options });
     return text({ ...opened, snapshot: inspection });
   } catch (error) {
     // The action already succeeded. Keep its receipt so the agent retries only the read.
@@ -185,7 +200,7 @@ async function withSnapshot(opened) {
 async function openAndRead(action, args) {
   const { snapshot = false, ...params } = args;
   const opened = await cmd(action, params);
-  return snapshot ? withSnapshot(opened) : text(opened);
+  return snapshot ? withSnapshot(opened, snapshot) : text(opened);
 }
 
 browserTool(
@@ -213,7 +228,7 @@ browserTool(
   'browser_open_tab',
   '后台新开标签并返回 tabId。取得所需结果后及时调用 browser_close_tab 回收本会话创建的临时页面。' +
     '注意:如果目标页面用户已经开着(尤其是已登录的后台),用 browser_attach_tab 直接接管那一页,别在这儿重开一个。',
-  { url: z.string().describe('要打开的网址'), snapshot: z.boolean().optional().describe('true=打开后同时返回最多12000字符的快照与UID，省去下一次调用') },
+  { url: z.string().describe('要打开的网址'), snapshot: afterAction },
   run((args) => openAndRead('open_tab', args))
 );
 
@@ -246,7 +261,7 @@ browserTool(
     match: z.string().optional().describe('按标题/网址关键字定位,匹配到多个会报错让你改用 tabId'),
     group: z.boolean().optional().describe('默认 false:原地接管。true=拉进本 agent 的彩色标签组(会挪动标签位置)'),
     force: z.boolean().optional().describe('该标签正被别的 agent 占用时强行抢过来'),
-    snapshot: z.boolean().optional().describe('true=接管后同时返回快照与UID，省去下一次调用'),
+    snapshot: afterAction,
   },
   run((args) => openAndRead('attach_tab', args))
 );
@@ -268,8 +283,8 @@ browserTool(
 browserTool(
   'browser_navigate',
   '导航标签页:传网址,或 back / forward / reload。',
-  { tabId: z.number().int().positive(), url: z.string().describe('网址 | back | forward | reload') },
-  run(async ({ tabId, url }) => text(await cmd('navigate', { tabId, url })))
+  { tabId: z.number().int().positive(), url: z.string().describe('网址 | back | forward | reload'), snapshot: afterAction },
+  run((args) => openAndRead('navigate', args))
 );
 
 browserTool(
@@ -279,17 +294,75 @@ browserTool(
     '隐藏字段(nonce/CSRF)和被 CSS 藏起来的 file input 也会一并列出。只需定位控件时传 interactiveOnly:true 减少输出。',
   {
     tabId: z.number().int().positive(),
-    maxChars: z.number().int().min(1).max(200000).optional().describe('默认 30000'),
-    selector: z.string().optional().describe('只快照该 CSS 选择器内的区域,如 "#col-left"、"form#addtag"'),
-    interactiveOnly: z.boolean().optional().describe('只返回交互控件,省略正文、标题和图片说明;默认 false'),
+    ...snapshotFields,
   },
-  run(async ({ tabId, maxChars, selector, interactiveOnly }) => {
-    const r = await cmd('snapshot', { tabId, maxChars, selector, interactiveOnly });
+  run(async (args) => {
+    const r = await cmd('snapshot', args);
     return text(`browser: ${r.browserName} [${r.browserId}]\n` + r.text + `\n\n(共 ${r.elements} 个交互元素${r.truncated ? ',已截断' : ''})`);
   })
 );
 
 const pointerMotion = z.literal('smooth').optional().describe('在目标控件内派发一小段合成鼠标轨迹，可在后台使用');
+
+const tabReadFields = {
+  tabId: z.number().int().positive(),
+  selector: snapshotFields.selector,
+  maxChars: z.number().int().min(1).max(12000).optional(),
+  waitFor: z.strictObject({
+    selector: z.string().min(1), visible: z.boolean().optional(),
+    timeoutMs: z.number().int().min(0).max(30000).optional(),
+  }).optional(),
+};
+const tabRead = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('snapshot'), ...snapshotFields, ...tabReadFields }),
+  z.strictObject({ action: z.literal('extract'), ...tabReadFields }),
+]);
+
+async function readTab({ tabId, action, waitFor, maxChars = 4000, ...options }) {
+  const params = { ...options, maxChars };
+  try {
+    let data;
+    if (waitFor) {
+      const steps = [{ action: 'wait_for', ...waitFor }, { action, ...params }];
+      const batch = await cmd('batch', { tabId, steps });
+      if (!batch.ok) throw new Error(batch.error);
+      data = batch.result;
+    } else {
+      data = await cmd(action, { tabId, ...params });
+    }
+    const result = action === 'snapshot'
+      ? { text: data.text, elements: data.elements }
+      : { content: data.content, totalChars: data.totalChars };
+    return { tabId, action, ok: true, ...result, truncated: data.truncated };
+  } catch (error) {
+    return { tabId, action, ok: false, error: errorInfo(error, 'browser_' + action) };
+  }
+}
+
+browserTool(
+  'browser_read_tabs',
+  '并行读取同一配置下 1–8 个已持有的不同标签，按输入顺序返回。extract 取正文，snapshot 刷新控件 UID。每页默认 4000 字符。可用 waitFor 等待选择器。仅重试失败项。',
+  { reads: z.array(tabRead).min(1).max(8) },
+  run(async ({ reads }) => {
+    if (new Set(reads.map(read => read.tabId)).size !== reads.length) {
+      throw new Error('invalid_params: 同一批读取中 tabId 必须唯一');
+    }
+    // Resolve one profile before launching any branch, even on a fresh MCP session.
+    const route = browserRouting.getStore();
+    route.browserId ??= selectedBrowserId;
+    if (route.browserId == null) {
+      const { browsers } = await cmd('list_browsers');
+      if (!browsers.length) throw new Error('extension_not_connected: Chrome 扩展未连接');
+      if (browsers.length !== 1) throw new Error('browser_selection_required: 多套 Chrome 配置在线，请指定 browserId');
+      route.browserId = browsers[0].browserId;
+      selectedBrowserId ??= route.browserId;
+    }
+    const results = await Promise.all(reads.map(readTab));
+    const succeeded = results.filter(result => result.ok).length;
+    const payload = { browserId: route.browserId, succeeded, failed: results.length - succeeded, results };
+    return { ...text(JSON.stringify(payload)), ...(succeeded ? {} : { isError: true }) };
+  })
+);
 
 const batchStep = z.discriminatedUnion('action', [
   z.object({ action: z.literal('fill'), uid: z.string(), text: z.string() }),
@@ -300,7 +373,7 @@ const batchStep = z.discriminatedUnion('action', [
   z.object({ action: z.literal('press_key'), key: z.string(), uid: z.string().optional() }),
   z.object({ action: z.literal('submit'), uid: z.string() }),
   z.object({ action: z.literal('wait_for'), text: z.string().optional(), selector: z.string().optional(), gone: z.boolean().optional(), visible: z.boolean().optional(), timeoutMs: z.number().int().min(0).max(120000).optional() }),
-  z.object({ action: z.literal('snapshot'), selector: z.string().optional(), maxChars: z.number().int().positive().optional(), interactiveOnly: z.boolean().optional() }),
+  z.object({ action: z.literal('snapshot'), ...snapshotFields }),
   z.object({ action: z.literal('extract'), selector: z.string().optional(), format: z.enum(['text', 'html']).optional(), maxChars: z.number().int().positive().optional() }),
   z.object({ action: z.literal('scroll'), uid: z.string().optional(), to: z.union([z.enum(['top', 'bottom']), z.number()]).optional(), by: z.number().optional() }),
 ]);
@@ -341,14 +414,14 @@ browserTool(
   '后台点击快照控件。motion:"smooth" 可模拟微动。普通新标签链接返回 opened_in_background 和新 tabId，请用新 tabId 读取快照。遇到 handoff_required 保留页面。',
   {
     tabId: z.number().int().positive(), uid: z.string(), dblClick: z.boolean().optional(), motion: pointerMotion,
-    snapshot: z.boolean().optional().describe('同时返回操作后的快照和新 UID。后台打开链接时读取新标签。'),
+    snapshot: afterAction,
   },
   run(async ({ snapshot, ...params }) => {
     const result = await cmd('click', params);
     if (result.status === 'first_click_only') {
       return { ...text({ ...result, errorInfo: errorInfo('first_click_only: ' + result.note, 'browser_click') }), isError: true };
     }
-    if (snapshot) return withSnapshot({ ...result, tabId: result.tabId ?? params.tabId });
+    if (snapshot) return withSnapshot({ ...result, tabId: result.tabId ?? params.tabId }, snapshot);
     return text(result);
   })
 );

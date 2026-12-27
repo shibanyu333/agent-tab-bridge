@@ -10,7 +10,7 @@ import { WebSocketServer } from 'ws';
 import { stateDir, readOrCreateKey } from './credentials.js';
 import { fileURLToPath } from 'node:url';
 import { extensionIdForPath } from './extension-identity.js';
-import { validateBatch, usesSmoothPointer, BATCH_BUDGET_MS } from '../extension/batch.js';
+import { validateBatch, usesSmoothPointer, usesSnapshotMatch, BATCH_BUDGET_MS } from '../extension/batch.js';
 import { VERSION, PROTOCOL_VERSION } from './version.js';
 
 const PORT = Number(process.env.ATB_PORT || 8737);
@@ -82,6 +82,10 @@ function execute(session, action, params = {}) {
   return new Promise((resolve, reject) => {
     const browser = resolveBrowser(session, params.browserId);
     if (action === 'batch') validateBatch(params);
+    if (action === 'snapshot' && params.match !== undefined &&
+        (typeof params.match !== 'string' || !params.match.trim() || params.match.length > 200)) {
+      throw new Error('invalid_params: match 需要 1–200 字符的控件名称关键词');
+    }
     const directMotion = (action === 'click' || action === 'hover') && params.motion !== undefined;
     if (directMotion && params.motion !== 'smooth') throw new Error('invalid_params: motion 仅支持 smooth');
     const required = [];
@@ -89,6 +93,7 @@ function execute(session, action, params = {}) {
     if (action === 'open_window') required.push('native_window');
     if (action === 'screenshot') required.push('screenshot_no_switch');
     if (usesSmoothPointer(action, params)) required.push('smooth_pointer');
+    if (usesSnapshotMatch(action, params)) required.push('snapshot_match');
     const operations = action === 'batch' ? params.steps.map((step) => step.action) : [action];
     if (operations.some((op) => ['click', 'hover', 'submit'].includes(op))) required.push('background_links');
     for (const feature of required) {
@@ -182,7 +187,7 @@ function onExtension(ws, id) {
 function onAgent(ws, name, clientVersion, resumeKey) {
   ws.on('error', () => ws.terminate());
   const s = newSession(name, ws, clientVersion, resumeKey);
-  ws.send(JSON.stringify({ type: 'registered', sessionId: s.id, name: s.name, color: s.color, capabilities: ['smooth_pointer'] }));
+  ws.send(JSON.stringify({ type: 'registered', sessionId: s.id, name: s.name, color: s.color, capabilities: ['smooth_pointer', 'snapshot_match'] }));
   ws.on('message', async (raw) => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;

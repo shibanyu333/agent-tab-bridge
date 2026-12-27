@@ -52,7 +52,7 @@ curl -s -X POST localhost:8737/v1/session/$SID/command -H "Authorization: Bearer
 | `detach_tab` | `{tabId, ungroup?}` | `{detached,wasAdopted}` — 还给用户,页面不关 |
 | `close_tab` | `{tabId, force?}` | `{closed}` — 接管来的标签需 `force:true` |
 | `navigate` | `{tabId, url}`(url=网址\|back\|forward\|reload) | `{tabId,url,title,status}` |
-| `snapshot` | `{tabId, maxChars?, selector?, interactiveOnly?}` | `{text,elements,truncated}` — text 里每个可交互元素带 不透明的 `[e文档标识_快照版本_编号]` uid;`interactiveOnly:true` 省略正文,保留交互控件 |
+| `snapshot` | `{tabId, maxChars?, selector?, interactiveOnly?, match?}` | `{text,elements,truncated}`，每个控件带不透明 UID。`interactiveOnly:true` 省略正文，`match` 仅返回名称包含关键词的控件，忽略大小写 |
 | `screenshot` | `{tabId, fullPage?, format?, quality?, allowTabSwitch?, restoreWindow?}` | `{base64, mimeType}` |
 | `click` | `{tabId, uid, dblClick?, motion?}` | 通常返回 `{clicked,status}`，新标签链接返回 `{status:"opened_in_background",sourceTabId,tabId,url}` |
 | `fill` | `{tabId, uid, text}` | `{filled,value}` |
@@ -123,7 +123,9 @@ v0.6.3 的 `background_links` 能力适用于点击、悬停和表单提交。�
 
 ## Agent 操作语义（0.6.0）
 
-MCP open_tab/attach_tab 支持 snapshot:true，成功后同次返回首个快照。快照读取失败保留 tabId 与 snapshotError，避免重复打开标签。此组合在 MCP 层完成；原 WS/REST open_tab/attach_tab 保持原结构。
+MCP 的 open_tab、attach_tab、navigate、click 支持 `snapshot:true` 或 `snapshot:{selector?,match?,interactiveOnly?,maxChars?}`，默认 12000 字符。快照读取失败保留原操作回执、tabId 与 snapshotError。该组合在 MCP 层完成，快照反映读取时的页面状态。异步更新可用 wait_for 等待成功条件。
+
+MCP `browser_read_tabs` 在同一配置并行发出 1–8 个不同标签的 snapshot 或纯文本 extract。每项可选 `waitFor:{selector,visible?,timeoutMs?}`，等待时间最多 30000 毫秒。等待与读取共用一条 batch。返回 `{browserId,succeeded,failed,results}`，按输入顺序保留各项的 tabId、action、ok 和结果或 error。所有项失败时 MCP 返回 isError。WS/REST 客户端可以直接并发调用已有命令。
 
 batch 的全部步骤先验证，失败不执行任何步骤；执行期间同标签不插入其他命令，整体预算 120 秒，每一步等待会受剩余预算限制。失败返回已完成步骤，失败步骤可能已有部分效果，不自动重放。所有桥接命令带 deadline，扩展不会启动已经过期的排队命令。已开始的操作仍须核实结果。
 

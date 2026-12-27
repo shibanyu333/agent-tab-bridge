@@ -163,6 +163,22 @@ try {
     () => flow(true),
     31,
   );
+  const reads = tabs.map(tabId => ({ tabId, action: 'extract', selector: '#form' }));
+  const readTabs = await measure(
+    async () => {
+      for (const { action, ...args } of reads) {
+        const data = JSON.parse(await tool(action, args));
+        assert.match(data.content, /Apply/);
+      }
+    },
+    async () => {
+      const data = JSON.parse(await tool('read_tabs', { reads }));
+      assert.equal(data.succeeded, tabs.length);
+      assert.deepEqual(data.results.map(result => result.tabId), tabs);
+      for (const result of data.results) assert.match(result.content, /Apply/);
+    },
+    31,
+  );
   async function read(id) {
     const r = JSON.parse(
       await tool('evaluate', {
@@ -188,6 +204,7 @@ try {
         medianMs: {
           snapshot: { fullPage: snapshots[0], scopedForm: snapshots[1] },
           formFlow: { fourCalls: form[0], oneBatch: form[1] },
+          fourTabExtracts: { fourCalls: readTabs[0], oneReadTabs: readTabs[1] },
           fourTabs: { serial: read4[0], concurrent: read4[1] },
         },
         snapshotChars: chars,

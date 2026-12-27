@@ -15,6 +15,8 @@ Use the registered MCP tools to work in the user's local Chrome profile. The ext
 
 ## Read and act
 
+- In v0.7.0+, pass `snapshot:{selector:"form",match:"Save"}` on open, attach, navigate or click to get matching UIDs in the same MCP call. Use `match` on snapshots to select controls by a case-insensitive name fragment. For a general overview use `snapshot:true`.
+- Use `browser_read_tabs` for 1–8 distinct owned tabs in the same profile. Each item in `reads` needs a `tabId` and an `action` of `extract` or `snapshot`. Add `selector`, `maxChars` or `waitFor:{selector,visible:true}` as needed. Only snapshot reads refresh UIDs. Check each result's `ok` and retry only failed reads.
 - Use `browser_snapshot` to locate controls. On a large page, set `selector` to the relevant form or panel and `interactiveOnly:true` when only controls are needed. For text or table contents, use `browser_extract` with a selector.
 - Copy element UIDs from the latest snapshot for that tab. Refresh them after navigation or a change to the target controls. Taking another snapshot invalidates earlier UIDs.
 - Use `browser_fill_form` for several fields and `browser_submit_form` when the site uses native form submission. Verify the site's response with `browser_wait_for` and an extract or snapshot. A dispatched click alone does not establish success.

@@ -11,6 +11,11 @@ export function usesSmoothPointer(action, params) {
   return action === 'batch' && params.steps.some((step) => step.motion === 'smooth');
 }
 
+export function usesSnapshotMatch(action, params) {
+  if (action === 'snapshot') return params.match !== undefined;
+  return action === 'batch' && params.steps.some(step => step.action === 'snapshot' && step.match !== undefined);
+}
+
 export function validateBatch({ tabId, steps } = {}) {
   if (!integer(tabId, 1, Number.MAX_SAFE_INTEGER)) throw new Error('invalid_params: batch 需要有效 tabId');
   if (!Array.isArray(steps) || steps.length < 1 || steps.length > 20) throw new Error('invalid_params: batch 需要 1–20 步');
@@ -32,6 +37,7 @@ export function validateBatch({ tabId, steps } = {}) {
     if (step.timeoutMs !== undefined && !integer(step.timeoutMs, 0, BATCH_BUDGET_MS)) invalid();
     if (step.maxChars !== undefined && !integer(step.maxChars, 1, 200000)) invalid();
     if (step.selector !== undefined && !text(step.selector)) invalid();
+    if (step.match !== undefined && (step.action !== 'snapshot' || !text(step.match) || !step.match.trim() || step.match.length > 200)) invalid();
     if (step.interactiveOnly !== undefined && typeof step.interactiveOnly !== 'boolean') invalid();
     if (step.gone !== undefined && typeof step.gone !== 'boolean') invalid();
     if (step.visible !== undefined && typeof step.visible !== 'boolean') invalid();

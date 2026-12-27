@@ -250,6 +250,19 @@ test('two Chrome profiles coexist and concurrent MCP calls route identical tab I
   assert.match(missing.text, /browser_not_connected/);
   assert.equal(receivedA.length, beforeA);
   assert.equal(receivedB.length, beforeB);
+  const reads = [{ action: 'snapshot', tabId: 1 }, { action: 'snapshot', tabId: 2 }];
+  const multi = JSON.parse((await call('browser_read_tabs', { reads, browserId: 'profile-personal' })).text);
+  assert.equal(multi.succeeded, 2);
+  assert.equal(multi.browserId, 'profile-personal');
+  assert.deepEqual(multi.results.map(r => r.text), ['个人', '个人']);
+  assert.equal(receivedA.length, beforeA);
+  assert.equal(receivedB.length, beforeB + 2);
+  const duplicate = await call('browser_read_tabs', { reads: [reads[0], reads[0]] });
+  assert.equal(duplicate.error, true);
+  assert.equal(receivedA.length, beforeA);
+  const invalid = await call('browser_read_tabs', { reads: [reads[0], { action: 'click', tabId: 2 }] });
+  assert.equal(invalid.error, true);
+  assert.equal(receivedA.length, beforeA);
 });
 
 test('a bound profile disconnect cannot silently redirect to another and reconnect preserves its identity', async (t) => {
@@ -344,6 +357,9 @@ test('version diagnostics identify stale MCP clients and reject unsupported brow
   const shot = await call('browser_screenshot', { tabId: 1 });
   assert.equal(shot.error, true);
   assert.match(shot.text, /screenshot_no_switch/);
+  const filtered = await call('browser_snapshot', { tabId: 1, match: 'Save' });
+  assert.equal(filtered.error, true);
+  assert.match(filtered.text, /browser_upgrade_required:.*snapshot_match/);
   for (const [name, args] of [
     ['browser_click', { tabId: 1, uid: 'known', motion: 'smooth' }],
     ['browser_batch', { tabId: 1, steps: [{ action: 'click', uid: 'known', motion: 'smooth' }] }],

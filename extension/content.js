@@ -9,7 +9,8 @@
 
   let uidSeq = 0;
   let snapshotSeq = 0;
-  const documentId = [...crypto.getRandomValues(new Uint32Array(4))].map((n) => n.toString(16)).join('-');
+  const documentBytes = crypto.getRandomValues(new Uint8Array(16));
+  const documentId = btoa(String.fromCharCode(...documentBytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
   const els = new Map(); // uid -> WeakRef<Element>
   const ops = {};
   let popupBlocked = false;
@@ -151,7 +152,7 @@
     return String(rawAccName(el)).trim().replace(/\s+/g, ' ').slice(0, 80);
   }
 
-  function descr(el) {
+  function descr(el, name) {
     const tag = el.tagName.toLowerCase();
     const uid = `e${documentId}_${snapshotSeq}_${++uidSeq}`;
     els.set(uid, new WeakRef(el));
@@ -159,7 +160,7 @@
     if (tag === 'input') kind = `input(${el.type || 'text'})`;
     const role = el.getAttribute('role');
     if (role) kind += ` role=${role.slice(0, 80)}`;
-    let line = `[${uid}] ${kind} "${accName(el).replace(/"/g, "'")}"`;
+    let line = `[${uid}] ${kind} "${name.replace(/"/g, "'")}"`;
     if (tag === 'a') {
       const href = el.getAttribute('href') || '';
       const target = el.getAttribute('target') ?? el.ownerDocument.querySelector('base[target]')?.target;
@@ -196,12 +197,15 @@
     return t === 'hidden' || t === 'file';
   }
 
-  ops.snapshot = ({ maxChars = 30000, selector, interactiveOnly = false }) => {
+  ops.snapshot = ({ maxChars = 30000, selector, interactiveOnly = false, match }) => {
+    const needle = match?.trim().toLowerCase();
+    if (match !== undefined && !needle) throw new Error('invalid_params: match 需要控件名称关键词');
+    const controlsOnly = interactiveOnly || !!needle;
+    const root = selector ? document.querySelector(selector) : document.body;
+    if (!root) throw new Error(`选择器无匹配: ${selector}`);
     uidSeq = 0;
     snapshotSeq++;
     els.clear();
-    const root = selector ? document.querySelector(selector) : document.body;
-    if (!root) throw new Error(`选择器无匹配: ${selector}`);
     const lines = [`url: ${location.href.slice(0, 2048)}`, `title: ${document.title.slice(0, 200)}`];
     if (selector) lines.push(`scope: ${selector}`);
     lines.push('');
@@ -216,6 +220,12 @@
       budget -= l.length + 1;
     };
 
+    const pushControl = (depth, el) => {
+      const name = accName(el);
+      if (needle && !name.toLowerCase().includes(needle)) return;
+      push(depth, descr(el, name));
+    };
+
     const walkChildren = (node, depth, suppressText = false) => {
       for (let child = node.firstChild; child; child = child.nextSibling) {
         if (budget <= 0) { truncated = true; return; }
@@ -226,7 +236,7 @@
     const visit = (node, depth, suppressText = false) => {
       if (budget <= 0) { truncated = true; return; }
       if (node.nodeType === Node.TEXT_NODE) {
-        if (!interactiveOnly && !suppressText) {
+        if (!controlsOnly && !suppressText) {
           const t = node.textContent.replace(/\s+/g, ' ').trim();
           if (t && t.length > 1) push(depth, `text "${t.slice(0, 200)}"`);
         }
@@ -239,10 +249,10 @@
       const tag = el.tagName.toLowerCase();
       if (SKIP_TAGS.has(tag)) return;
       if (hidesSubtree(el)) {
-        if (isFormField(el)) push(depth, descr(el));
+        if (isFormField(el)) pushControl(depth, el);
         for (const field of el.querySelectorAll('input[type="hidden"], input[type="file"]')) {
           if (budget <= 0) { truncated = true; break; }
-          push(depth, descr(field));
+          pushControl(depth, field);
         }
         return;
       }
@@ -251,20 +261,20 @@
         let idoc = null;
         try { idoc = el.contentDocument; } catch {}
         if (idoc?.body) {
-          push(depth, `-- iframe src=${(el.src || '').slice(0, 100)} --`);
+          if (!needle) push(depth, `-- iframe src=${(el.src || '').slice(0, 100)} --`);
           visit(idoc.body, depth + 1);
-        } else push(depth, `iframe(跨域不可读) src=${(el.src || '').slice(0, 100)}`);
+        } else if (!needle) push(depth, `iframe(跨域不可读) src=${(el.src || '').slice(0, 100)}`);
         return;
       }
       let describesText = false;
       if (isVisible(el) || isFormField(el)) {
         if (isInteractive(el)) {
-          push(depth, descr(el));
+          pushControl(depth, el);
           describesText = true;
-        } else if (!interactiveOnly && /^h[1-6]$/.test(tag)) {
+        } else if (!controlsOnly && /^h[1-6]$/.test(tag)) {
           push(depth, `${tag} "${(el.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 120)}"`);
           describesText = true;
-        } else if (!interactiveOnly && tag === 'img') {
+        } else if (!controlsOnly && tag === 'img') {
           const alt = el.getAttribute('alt');
           if (alt) push(depth, `img "${alt.slice(0, 80)}"`);
         }
@@ -282,7 +292,7 @@
       const dialogs = [...document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]')]
         .filter((el) => isVisible(el) && !hidesSubtree(el));
       for (const dialog of dialogs.reverse()) {
-        push(0, `-- dialog "${accName(dialog)}" --`);
+        if (!needle) push(0, `-- dialog "${accName(dialog)}" --`);
         visit(dialog, 0);
       }
     }

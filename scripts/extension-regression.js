@@ -134,8 +134,47 @@ try {
     chrome.tabs.onActivated.addListener(({ tabId }) => globalThis.activated.push(tabId));
   });
   const batchTab = JSON.parse(await mcpCall('browser_open_tab', { url: base, snapshot: true }));
-  const lookup = JSON.parse(await mcpCall('browser_open_tab', { url: base + '/complex' }));
-  assert.match(await mcpCall('browser_extract', { tabId: lookup.tabId }), /Save campaign/);
+  const lookup = JSON.parse(await mcpCall('browser_open_tab', {
+    url: base + '/complex', snapshot: { selector: 'main', match: 'CAMPAIGN' },
+  }));
+  assert.equal(lookup.snapshot.elements, 1);
+  assert.match(lookup.snapshot.text, /Save campaign/);
+  assert.doesNotMatch(lookup.snapshot.text, /Conversion details/);
+  const stale = lookup.snapshot.text.match(/\[([^\]]+)\] button "Save campaign"/)[1];
+  const mixed = JSON.parse(await mcpCall('browser_read_tabs', { reads: [
+    { action: 'snapshot', tabId: lookup.tabId, match: 'Conversion', waitFor: { selector: '.conversion', visible: true } },
+    { action: 'extract', tabId: batchTab.tabId, selector: '#missing' },
+    { action: 'extract', tabId: tab.tabId },
+  ] }));
+  assert.equal(mixed.succeeded, 1);
+  assert.equal(mixed.failed, 2);
+  assert.deepEqual(mixed.results.map(r => r.tabId), [lookup.tabId, batchTab.tabId, tab.tabId]);
+  assert.equal(mixed.results[0].elements, 1);
+  assert.equal(mixed.results[1].error.retrySafe, true);
+  assert.equal(mixed.results[2].error.code, 'tab_not_owned');
+  const expiredClick = await mcpClient.callTool({ name: 'browser_click', arguments: { tabId: lookup.tabId, uid: stale } });
+  assert.equal(expiredClick.structuredContent.error.code, 'stale_reference');
+  const fresh = mixed.results[0].text.match(/\[([^\]]+)\] div "Conversion details"/)[1];
+  const updated = JSON.parse(await mcpCall('browser_click', {
+    tabId: lookup.tabId, uid: fresh, snapshot: { selector: '.conversion', match: 'opened' },
+  }));
+  assert.equal(updated.snapshot.elements, 1);
+  assert.match(updated.snapshot.text, /Conversion opened/);
+  const navigated = JSON.parse(await mcpCall('browser_navigate', {
+    tabId: lookup.tabId, url: base + '/pointer', snapshot: { selector: '#target', interactiveOnly: true },
+  }));
+  assert.match(navigated.snapshot?.text ?? '', /Pointer target/, JSON.stringify(navigated.snapshotError));
+  const together = JSON.parse(await mcpCall('browser_read_tabs', { reads: [
+    { action: 'extract', tabId: lookup.tabId, selector: 'button', maxChars: 4 },
+    { action: 'extract', tabId: batchTab.tabId, selector: 'form' },
+  ] }));
+  assert.equal(together.succeeded, 2);
+  assert.equal(together.results[0].content, 'Poin');
+  assert.equal(together.results[0].truncated, true);
+  assert.match(together.results[1].content, /Submit/);
+  assert.deepEqual(await worker.evaluate(() => globalThis.activated), []);
+  console.log('PASS: scoped post-action snapshots, parallel reads, tab ownership and partial failures');
+  assert.match(await mcpCall('browser_extract', { tabId: lookup.tabId }), /Pointer target/);
   await mcpCall('browser_close_tab', { tabId: lookup.tabId });
   const remaining = JSON.parse(await mcpCall('browser_list_tabs', {})).tabs;
   assert.deepEqual(remaining.map((tab) => tab.tabId), [batchTab.tabId]);
